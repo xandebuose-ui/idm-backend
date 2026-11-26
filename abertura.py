@@ -93,6 +93,9 @@ def _origem(txt1, todos_lead, ad):
 
 def _tags(cod, txt_lead, camp):
     t = []
+    tc = tag_campanha(camp)
+    if tc:
+        t.append(tc)
     if cod in TAG and cod != "posop":
         t.append(TAG[cod])
     if _FLAC.search(txt_lead) or "CAM 11" in (camp or ""):
@@ -239,6 +242,25 @@ def chave_campanha(nome):
     n = re.sub(r"R\$\s*\d+", "", n)
     return re.sub(r"[^a-z0-9]+", "-", n.lower()).strip("-")[:120]
 
+_SERV = [(re.compile(r"flacidez", re.I), "flacidez"), (re.compile(r"p[oó]s[\s-]*operat|cirurgi|caminho certo|lipo", re.I), "posop")]
+
+def _servico(frase, nome_camp):
+    """Etiqueta de servico da campanha, decidida sozinha pela frase (e nome). Cria a etiqueta no CE se faltar."""
+    txt = "%s %s" % (frase or "", nome_camp or "")
+    for rx, k in _SERV:
+        if rx.search(txt):
+            return TAG[k], k
+    m = re.search(r"(?:tratamento|procedimento)s?\s+(?:para|de)\s+([a-zà-ÿ ]{3,30})", frase or "", re.I)
+    if not m:
+        return None, None
+    nome = "Lead " + m.group(1).strip().title()
+    ach = _don._req("GET", "tag?per_page=100")
+    for t in ach.get("data") or []:
+        if (t.get("label") or "").strip().lower() == nome.lower():
+            return t.get("uuid"), nome
+    t = _don._req("POST", "tag", {"label": nome, "color": "beige"})
+    return t.get("uuid"), nome
+
 def _registra_campanha(ad, body):
     db = _fw._get_db()
     nome = ad.get("campaign_name")
@@ -246,20 +268,48 @@ def _registra_campanha(ad, body):
     ref = db.collection("escuta_campanhas").document(slug)
     s = ref.get()
     msg = body.get("message") if not body.get("from_me") else None
-    if s.exists:
-        d = s.to_dict() or {}
-        if msg and not d.get("frase"):
-            ref.set({"frase": msg[:200]}, merge=True)
-        return
-    tipo = "remarketing" if re.search(r"rmkt|reativa", nome, re.I) else "captacao"
-    ref.set({"nome": nome, "tipo": tipo, "frase": (msg or "")[:200], "visto_em": _now_utc().isoformat() + "Z",
-             "anuncio": ad.get("ad_name"), "etiqueta_servico": None})
+    anuncio = ad.get("ad_name")
+    d = (s.to_dict() or {}) if s.exists else {}
+    nova = not s.exists
+    anuncios = set(d.get("anuncios") or ([d.get("anuncio")] if d.get("anuncio") else []))
+    anuncio_novo = bool(anuncio) and anuncio not in anuncios and not nova
+    upd = {}
+    if nova:
+        upd.update({"nome": nome, "tipo": "remarketing" if re.search(r"rmkt|reativa", nome, re.I) else "captacao",
+                    "visto_em": _now_utc().isoformat() + "Z"})
+    if msg and not d.get("frase"):
+        upd["frase"] = msg[:200]
+    if not d.get("etiqueta_uuid") and (msg or d.get("frase")):
+        try:
+            uid, rot = _servico(msg or d.get("frase"), nome)
+            if uid:
+                upd.update({"etiqueta_uuid": uid, "etiqueta_servico": rot})
+        except Exception as e:
+            print("[abertura] etiqueta campanha:", repr(e)[:120], flush=True)
+    if anuncio:
+        anuncios.add(anuncio)
+        upd["anuncios"] = sorted(a for a in anuncios if a)
+    if upd:
+        ref.set(upd, merge=True)
+    if (nova or anuncio_novo) and (msg or nova):
+        tipo = upd.get("tipo") or d.get("tipo")
+        rot = upd.get("etiqueta_servico") or d.get("etiqueta_servico") or "a definir pela 1ª frase"
+        txt = ("📣 Jarbas: %s no ar.\nCampanha: %s (%s)\nAnúncio: %s\nFrase: \"%s\"\nJá cadastrei no IDM e no CRM; os leads entram com oportunidade, orçamento provisório e etiquetas (Trafego Pago Meta + %s). Nada para você fazer."
+               % ("Campanha NOVA" if nova else "Anúncio novo", nome, tipo, anuncio or "?", (msg or d.get("frase") or "?")[:120], rot))
+        try:
+            import diario as _d
+            _d.enviar(txt)
+        except Exception:
+            pass
+
+def tag_campanha(camp):
+    if not camp:
+        return None
     try:
-        import diario as _d
-        _d.enviar("📣 Jarbas: campanha NOVA detectada no Meta: *%s* (%s). Frase do 1º lead: \"%s\". "
-                  "Os leads já estão sendo abertos no CRM. Me diga a etiqueta de serviço desta campanha." % (nome, tipo, (msg or "?")[:120]))
+        d = _fw._get_db().collection("escuta_campanhas").document(chave_campanha(camp)).get()
+        return (d.to_dict() or {}).get("etiqueta_uuid") if d.exists else None
     except Exception:
-        pass
+        return None
 
 def varredura():
     """2 min: lead que aguarda IA/2h + conciliacao TimTim x CRM."""
@@ -299,6 +349,10 @@ def varredura():
             if r.exists and (r.to_dict() or {}).get("opp"):
                 continue
             mins = (agora - dt.datetime.fromisoformat(str(x.get("recebido_em")).replace("Z", "")[:19])).total_seconds() / 60
+            if mins >= 3:
+                rr = processar(f, "conciliacao", ad=(lead.get("ad") or None), telefone=("+" + re.sub(r"\D", "", str(lead.get("phone") or ""))) or None, nome=lead.get("name"))
+                if rr.get("opp"):
+                    continue
             if mins >= 15:
                 alertas.append({"fone": f, "nome": lead.get("name"), "min": int(mins),
                                 "campanha": (lead.get("ad") or {}).get("campaign_name")})

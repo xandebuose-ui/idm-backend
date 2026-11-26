@@ -162,8 +162,7 @@ def proximo_passo(fone_raw):
     hoje = (dt.datetime.utcnow() - dt.timedelta(hours=3)).date().isoformat()
     ag = agenda_cached().get(f) if f else None
     opps = list(_OPP_POR_FONE.get(f, [])) if f else []
-    vivas = [o for o in opps if (o.get("pipeline") or "").upper().startswith("LEADS")
-             and not (o.get("stage") or "").lower().startswith(("perdido", "desqualific", "ganho"))]
+    vivas = [o for o in opps if opp_viva(o.get("pipeline"), o.get("stage"))]
     etapa = vivas[0].get("stage") if vivas else None
     tarefas = [t for o in vivas for t in (o.get("tarefas") or [])]
     futuras = sorted(t["vence"] for t in tarefas if t.get("vence") and t["vence"][:10] >= hoje)
@@ -476,6 +475,18 @@ def classifica_identidade(fone_raw, nome=None, idx=None):
 
 
 
+REATIV_ENGAJADA = ("respondeu", "avalia", "compareceu")
+
+def opp_viva(pipe, stage):
+    """26/11 (etapa 3): lead vivo = LEADS fora de Perdido/Desqualif./Ganho OU REATIVACAO ja engajada
+    (Respondeu, Avaliacao agendada, Compareceu). 'A enviar'/D0/D3/D7 da reativacao fria nao entram."""
+    pipe = (pipe or "").upper(); st = (stage or "").lower()
+    if pipe.startswith("LEADS"):
+        return not st.startswith(("perdido", "desqualific", "ganho"))
+    if pipe.startswith("REATIV"):
+        return st.startswith(REATIV_ENGAJADA)
+    return False
+
 def situacao_lead(fone_raw):
     # Olha SO o funil LEADS: 'ativo' = tem opp LEADS viva (nao Perdido/Desqualificado/Ganho);
     # 'perdido' = tem opp mas nenhuma LEADS viva (Perdido/Desqualif. ou so Reativacao/Cliente -> Reativacao);
@@ -486,7 +497,7 @@ def situacao_lead(fone_raw):
     for o in opps:
         pipe = (o.get("pipeline") or "").upper()
         s = (o.get("stage") or "").lower()
-        if pipe.startswith("LEADS") and not (s.startswith("perdido") or s.startswith("desqualific") or s.startswith("ganho")):
+        if opp_viva(pipe, s):
             return "ativo"
     return "perdido"
 

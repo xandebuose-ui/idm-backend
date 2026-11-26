@@ -14,10 +14,19 @@ import firebase_writer as _fw
 import motor_cruzamento as _cruz
 
 TAGS = {"lead_pos_op": {"uuid": "0aee1e4e-46f4-4ba2-97c4-1bf469192580", "label": "Lead Pós Operatório"},
-        "trafego_meta": {"uuid": "0eb71244-31a9-40c7-b8c1-423bca594e30", "label": "Trafego Pago Meta"}}
+        "trafego_meta": {"uuid": "0eb71244-31a9-40c7-b8c1-423bca594e30", "label": "Trafego Pago Meta"},
+        # 26/11 etapa 3: origem organica (mesma regra do painel: 1a msg -> conversa -> CRM)
+        "org_bio": {"uuid": "584b7469-39ff-457d-bc48-de474a4e2283", "label": "Orgânico Bio"},
+        "org_instagram": {"uuid": "83f99be8-23e6-43b4-820b-a63beca7770c", "label": "Orgânico Instagram"},
+        "org_site": {"uuid": "f34a71f8-9fc2-4091-8db4-5824185b7ad8", "label": "Orgânico Site"},
+        "org_ia": {"uuid": "b0148143-d759-4cf7-be36-b8a93410138b", "label": "Orgânico IA"},
+        "google": {"uuid": "7c5ec375-2faa-4893-8022-c78ca84de532", "label": "Google"},
+        "indicacao": {"uuid": "4e07cb93-23a7-4a02-ac6d-fcc7683d85e8", "label": "Indicação"}}
+_CANAL_TAG = {"Bio": "org_bio", "Direct/Instagram": "org_instagram", "Site": "org_site", "Google": "google", "IA (ChatGPT)": "org_ia"}
 POS = {"pos_op_corporal", "pos_op_facial", "pre_operatorio"}
 FORA = {"fornecedor_parceiro", "teste_interno", "equipe_interna", "spam", "sem_telefone"}
 ST = {"ultima": None, "ok": None, "erro": None, "aplicadas": {}, "plano": {}, "falhas": 0}
+_OVR = {}
 _FEITO = set()   # (externalId, tag) ja aplicados neste processo (evita repetir se a lista do CE demorar a refletir)
 
 def _sp_now():
@@ -47,6 +56,11 @@ def plano():
     import fonte as _fonte
     convs = _fonte.indice() or _cruz._lista(None, cap=3000)
     out = {k: [] for k in TAGS}
+    global _OVR
+    try:
+        _OVR = {d.id: (d.to_dict() or {}) for d in db.collection("mkt_origem_override").stream()}
+    except Exception:
+        _OVR = {}
     vistos = set()
     for c in convs:
         ct = c.get("contact") or {}
@@ -67,6 +81,17 @@ def plano():
             quer.append("lead_pos_op")
         if str(fx.get("origem_codigo") or "").startswith("trafego"):
             quer.append("trafego_meta")
+        try:   # origem final pela regra do painel (pega origem que aparece no meio da conversa)
+            import painel_mkt as _pm
+            _b, _c, _p = _pm.classifica(dict(fx, fone=f), _OVR)
+            if _b in ("trafego", "reativacao") and "trafego_meta" not in quer:
+                quer.append("trafego_meta")
+            elif _b == "mkt" and _CANAL_TAG.get(_c):
+                quer.append(_CANAL_TAG[_c])
+            elif _b == "rel":
+                quer.append("indicacao")
+        except Exception as _eo:
+            pass
         for k in quer:
             if TAGS[k]["uuid"] not in tem and (str(ext), k) not in _FEITO:
                 out[k].append({"ext": str(ext), "fone": f, "nome": ct.get("name")})

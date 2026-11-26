@@ -185,8 +185,7 @@ def _deterministica(fk, ficha, msgs, crm, vendas, tt):
 
     # CRM / vendas
     opps = crm.get(fk) or []
-    leads_vivas = [o for o in opps if (o.get("pipeline") or "").upper().startswith("LEADS")
-                   and not (o.get("estagio") or "").lower().startswith(("perdido", "desqualific", "ganho"))]
+    leads_vivas = [o for o in opps if _cruz.opp_viva(o.get("pipeline"), o.get("estagio"))]   # 26/11: + REATIVACAO engajada
     comprou_crm = any((o.get("pipeline") or "").upper().startswith("CLIENTES") or (o.get("estagio") or "").lower().startswith("ganho") for o in opps)
     vs = vendas.get(fk) or []
     ganhos = [v for v in vs if v.get("status") == "won"]

@@ -233,10 +233,16 @@ def hook_tintim(evt, body):
                 time.sleep(30)
         threading.Thread(target=_go, daemon=True).start()
 
+def chave_campanha(nome):
+    """Mesma campanha mesmo se o marketing mudar o orcamento no nome (R$40/45/50) ou o texto entre parenteses."""
+    n = re.sub(r"\(.*?\)", "", nome or "")
+    n = re.sub(r"R\$\s*\d+", "", n)
+    return re.sub(r"[^a-z0-9]+", "-", n.lower()).strip("-")[:120]
+
 def _registra_campanha(ad, body):
     db = _fw._get_db()
     nome = ad.get("campaign_name")
-    slug = re.sub(r"[^a-z0-9]+", "-", nome.lower()).strip("-")[:120]
+    slug = chave_campanha(nome)
     ref = db.collection("escuta_campanhas").document(slug)
     s = ref.get()
     msg = body.get("message") if not body.get("from_me") else None

@@ -265,7 +265,8 @@ def _classifica_origem(msg, ct):
     if has("vi o anuncio", "vi o an\u00fancio", "vim pelo anuncio", "vim pelo an\u00fancio",
            "do anuncio", "do an\u00fancio", "pelo anuncio", "pelo an\u00fancio",
            "anuncio de pos", "an\u00fancio de p\u00f3s",
-           "quais sao os procedimentos de pos", "quais s\u00e3o os procedimentos de p\u00f3s"):
+           "quais sao os procedimentos de pos", "quais s\u00e3o os procedimentos de p\u00f3s",
+           "quero saber mais sobre o tratamento para flacidez"):   # 26/11: CAM 11 Flacidez = trafego (captacao)
         return "trafego_pago"
     if has("da bio", "pagina bio", "p\u00e1gina bio", "link da bio", "vim da bio", "sua pagina bio", "sua p\u00e1gina bio"):
         return "organico_bio"

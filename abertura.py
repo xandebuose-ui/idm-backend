@@ -1,0 +1,315 @@
+# -*- coding: utf-8 -*-
+"""
+IDM - ETAPA 2 (26/11/2026, aprovado pelo Xandao): ABERTURA AUTOMATICA EM TEMPO REAL.
+Gatilhos: webhook do TimTim (segundos), radar da CliniChat (1 min) e varredura de seguranca (2 min).
+Para cada lead NOVO (conversa iniciada depois de ABERTURA_DESDE):
+  - frase/clique identificado (anuncio, Bio, Site, Direct, reativacao) -> abre na hora;
+  - sem frase -> abre quando a IA da ficha disser que e lead, ou no limite de 2 h ("origem nao informada");
+  - cliente que ja comprou, fornecedor, equipe, ruido -> nao abre.
+Abre: cadastro de Lead (nome padrao) vinculado ao chat -> oportunidade COM orcamento provisorio na mesma
+chamada -> etiquetas. Funil: frase de reativacao -> REATIVACAO (Respondeu); resto -> LEADS (Entrada).
+Dona inicial: fila (Alexandre); a etapa 1 (donos.py) passa para quem responder.
+Nunca duplica: registro em escuta_abertura/{fone} + consulta das oportunidades ativas da pessoa.
+Campanha nova (TimTim) -> registro em escuta_campanhas + aviso ao Xandao.
+Conciliacao: lead de anuncio sem oportunidade ha 15 min -> alerta na /saude (vigia).
+"""
+import os, re, json, threading, datetime as dt
+import firebase_writer as _fw
+import motor_cruzamento as _cruz
+import donos as _don
+
+DESDE = os.environ.get("ABERTURA_DESDE", "2026-11-26T22:00:00")   # UTC: so conversas novas a partir do deploy
+LIMITE_MIN = 120
+FILA_SELLER, FILA_PESSOA = 96191, 10134578
+PIPE_LEADS, ST_ENTRADA = 6342, 41311
+PIPE_REAT, ST_RESPONDEU = 7547, 50235
+PLACEHOLDER = "c5d578d1-43e0-4a2b-9e22-cdf489caef88"
+TAG = {"trafego": "0eb71244-31a9-40c7-b8c1-423bca594e30", "posop": "0aee1e4e-46f4-4ba2-97c4-1bf469192580",
+       "flacidez": "9e523a2e-09ac-4660-b7ef-40b48f242bb8", "bio": "584b7469-39ff-457d-bc48-de474a4e2283",
+       "instagram": "83f99be8-23e6-43b4-820b-a63beca7770c", "site": "f34a71f8-9fc2-4091-8db4-5824185b7ad8",
+       "ia": "b0148143-d759-4cf7-be36-b8a93410138b", "google": "7c5ec375-2faa-4893-8022-c78ca84de532",
+       "indicacao": "4e07cb93-23a7-4a02-ac6d-fcc7683d85e8"}
+ORIGEM_ID = {"trafego": 587936, "bio": 447442, "site": 447251, "instagram": 392728, "google": 392726,
+             "indicacao": 392727, "ia": 591831}
+_REAT = re.compile(r"quero entender se meu p[oó]s", re.I)
+_FLAC = re.compile(r"flacidez", re.I)
+_POS = re.compile(r"p[oó]s[\s-]*operat|cirurgi|lipo|abdominoplast|mamoplast|operad", re.I)
+FORA = {"fornecedor_parceiro", "teste_interno", "equipe_interna", "spam", "sem_telefone"}
+ST = {"ultima": None, "abertas": 0, "erros": 0, "ultimo_erro": None, "alertas": []}
+_LOCK = threading.Lock()
+
+def _now_utc():
+    return dt.datetime.utcnow()
+
+def item_placeholder():
+    return {"item_id": "consultation:" + PLACEHOLDER, "morph_id": PLACEHOLDER, "morph_type": "consultation",
+            "morph_credit": False, "name": "AGUARDANDO QUALIFICAÇÃO DO LEAD", "quantity": 1, "professional_id": None,
+            "unit_amount": 0, "minimum_unit_amount": 0, "sale_price_type": "fixed", "unit_discount_amount": 0,
+            "nominal_amount": 0, "discount_amount": 0, "final_amount": 0, "procedure_id": None, "teeth_name": None}
+
+def orcamento_form(buyer, seller_person, opp_id=None):
+    hoje = (_now_utc() - dt.timedelta(hours=3)).date()
+    f = {"buyer_person_id": buyer, "seller_person_id": seller_person, "description": "AGUARDANDO QUALIFICAÇÃO DO LEAD",
+         "annotation": "Orçamento provisório criado pelo Jarbas (IDM). Substituir pelos itens reais após a Avaliação.",
+         "quote_date": hoje.isoformat(), "due_date": (hoje + dt.timedelta(days=30)).isoformat(), "type": "custom",
+         "items": [item_placeholder()], "combos": [], "status": "open", "discount_amount": 0, "nominal_amount": 0,
+         "final_amount": 0, "person_balance_withdraw_amount": 0, "sale_quote_payment_options": []}
+    if opp_id:
+        f["crm_opportunity_id"] = opp_id
+    return f
+
+def _msgs(db, f10):
+    out = []
+    for col in db.collection("escuta_conversas").document(f10).collections():
+        for m in col.stream():
+            d = m.to_dict() or {}
+            out.append((str(d.get("data") or ""), d.get("de"), d.get("texto") or ""))
+    out.sort()
+    return out
+
+def _origem(txt1, todos_lead, ad):
+    """-> (codigo, imediato)"""
+    if ad:
+        return "trafego", True
+    if _REAT.search(txt1 or ""):
+        return "trafego", True
+    cod = _cruz._classifica_origem(txt1 or "", {})
+    if cod == "trafego_pago" or _FLAC.search(txt1 or "") and "quero saber mais" in (txt1 or "").lower():
+        return "trafego", True
+    m = {"organico_bio": "bio", "organico_site": "site", "organico_instagram": "instagram"}
+    if cod in m:
+        return m[cod], True
+    junto = " ".join(todos_lead).lower()
+    c2 = _cruz._classifica_origem(junto, {})
+    if c2 == "organico_google":
+        return "google", False
+    if c2 == "relacionamento_indicacao":
+        return "indicacao", False
+    if re.search(r"chat ?gpt|intelig.ncia artificial|\bgemini\b|\bia\b", junto):
+        return "ia", False
+    if c2 == "trafego_pago":
+        return "trafego", False
+    return None, False
+
+def _tags(cod, txt_lead, camp):
+    t = []
+    if cod in TAG and cod != "posop":
+        t.append(TAG[cod])
+    if _FLAC.search(txt_lead) or "CAM 11" in (camp or ""):
+        t.append(TAG["flacidez"])
+    if _POS.search(txt_lead) or _REAT.search(txt_lead) or re.search(r"CAM 0[89]|CAM 10|ESCALA", camp or ""):
+        t.append(TAG["posop"])
+    return list(dict.fromkeys(t))
+
+def processar(f10, motivo="radar", ad=None, telefone=None, nome=None, forcar=False):
+    """Avalia 1 telefone (DDD+8). Idempotente."""
+    if not f10:
+        return {"ok": False, "motivo": "sem fone"}
+    with _LOCK:
+        db = _fw._get_db()
+        reg = db.collection("escuta_abertura").document(f10)
+        r0 = reg.get()
+        if r0.exists and (r0.to_dict() or {}).get("opp"):
+            return {"ok": True, "motivo": "ja aberto"}
+        conv = db.collection("escuta_conversas").document(f10).get().to_dict() or {}
+        chegada = str(conv.get("primeira_chegada") or "")
+        if not forcar and chegada and chegada[:19] < DESDE:
+            return {"ok": True, "motivo": "conversa anterior ao corte"}
+        ficha = db.collection("escuta_leads").document(f10).get().to_dict() or {}
+        man = (db.collection("escuta_tipo_manual").document(f10).get().to_dict() or {}).get("tipo")
+        ia = ficha.get("ia") or {}
+        tipo = man or ficha.get("tipo_contato") or ia.get("tipo_contato")
+        if tipo in FORA or ficha.get("interno"):
+            return {"ok": True, "motivo": "nao e lead (%s)" % tipo}
+        if (ficha.get("identidade") or _cruz.classifica_identidade(f10)) == "cliente":
+            return {"ok": True, "motivo": "cliente da base"}
+        ms = _msgs(db, f10)
+        lead_txts = [t for _, de, t in ms if de == "lead" and t]
+        txt1 = lead_txts[0] if lead_txts else (ficha.get("primeira_msg_lead") or "")
+        if txt1 and (_cruz._RUIDO.search(txt1) or _cruz._FORN.search(txt1)):
+            return {"ok": True, "motivo": "ruido/fornecedor"}
+        camp = (ad or {}).get("campaign_name")
+        cod, imediato = _origem(txt1, lead_txts, ad)
+        if not imediato:
+            ia_lead = (ia.get("tipo_contato") == "lead") or tipo == "lead"
+            idade = None
+            try:
+                idade = (_now_utc() - dt.datetime.fromisoformat(chegada.replace("Z", "")[:19])).total_seconds() / 60
+            except Exception:
+                pass
+            if not ia_lead and not (idade is not None and idade >= LIMITE_MIN):
+                return {"ok": True, "motivo": "aguardando IA ou 2h", "idade_min": idade}
+        fone_e164 = telefone or conv.get("fone_raw") or ""
+        if not fone_e164.startswith("+"):
+            fone_e164 = "+55" + re.sub(r"\D", "", fone_e164)[-11:] if fone_e164 else ""
+        try:
+            res = _abrir(db, f10, fone_e164, nome or conv.get("nome"), cod, _tags(cod, " ".join(lead_txts), camp),
+                         _REAT.search(txt1 or "") is not None, camp, motivo)
+            reg.set(dict(res, em=_now_utc().isoformat() + "Z", motivo=motivo, origem=cod, campanha=camp), merge=True)
+            if res.get("criada"):
+                ST["abertas"] += 1
+            return res
+        except Exception as e:
+            ST["erros"] += 1
+            ST["ultimo_erro"] = repr(e)[:200]
+            print("[abertura] erro %s: %r" % (f10[-4:], e), flush=True)
+            return {"ok": False, "erro": repr(e)[:200]}
+
+def _abrir(db, f10, fone_e164, nome, cod, tags, reat, camp, motivo):
+    q = re.sub(r"\D", "", fone_e164)[-9:]
+    ach = _don._req("GET", "person?per_page=5&sort_column=name&sort_direction=asc&search%5Bterm%5D=" + q)
+    pessoas = [p for p in (ach.get("data") or []) if q in re.sub(r"\D", "", str(p.get("phone") or ""))]
+    pid = pessoas[0]["id"] if pessoas else None
+    if pid:
+        ops = _don._req("GET", "crm/opportunity?per_page=25&search%5Bstatus%5D=active&search%5Blead%5D%5B%5D=" + str(pid))
+        vivas = [o for o in (ops.get("data") or []) if not o.get("is_discarded")
+                 and str(o.get("pipeline_name") or "").upper().startswith(("LEADS", "REATIV"))]
+        if vivas:
+            o = vivas[0]
+            if tags:
+                _don._req("PATCH", "person/tags", {"batch_mode": "add", "tags": tags, "person_ids": [str(pid)]})
+            if not o.get("sale_quote_id"):
+                _don._req("POST", "sales-quotes", orcamento_form(pid, FILA_PESSOA, o.get("id")))
+            return {"ok": True, "opp": o.get("uuid"), "criada": False, "pessoa": pid, "obs": "ja existia (completada)"}
+    if not pid:
+        nm = _don._nome_padrao(nome or "", fone_e164) or (nome or "").strip() or _don._nome_padrao("", fone_e164)
+        body = {"origin_id": ORIGEM_ID.get(cod), "referral_person_id": None, "custom_fields_values": [], "name": nm,
+                "annotation": None, "active": True, "document": None, "email": None,
+                "phone": {"type": "mobile", "phone_type": "mobile", "category": "billing", "number": fone_e164, "country": "BR"},
+                "address": None, "contacts": [], "emergency_contacts": [], "person_healthcare_companies": [], "documents": [],
+                "file": None, "avatar_id": None, "date_birth": None, "marital_status": None, "occupation": None, "sex": None,
+                "attachments": [], "tags_uuids": tags}
+        p = _don._req("POST", "person/lead", body)
+        pid = p.get("person_id") or p.get("id")
+        _don._req("PATCH", "person/clini-chat-sync", {"person_id": pid, "clini_chat_avatar_id": None,
+                                                     "phone": {"number": fone_e164, "country": "BR"}})
+    if tags:
+        _don._req("PATCH", "person/tags", {"batch_mode": "add", "tags": tags, "person_ids": [str(pid)]})
+    rot = {"trafego": "Tráfego pago", "bio": "Orgânico Bio", "site": "Orgânico Site", "instagram": "Orgânico Instagram",
+           "google": "Google", "indicacao": "Indicação", "ia": "IA"}.get(cod, "Origem não informada")
+    titulo = ("%s%s" % (rot, (" · " + camp) if camp else ""))[:120]
+    o = _don._req("POST", "crm/opportunity", {
+        "title": titulo, "customer_id": pid, "crm_pipeline_id": PIPE_REAT if reat else PIPE_LEADS,
+        "crm_pipeline_stage_id": ST_RESPONDEU if reat else ST_ENTRADA, "seller_id": FILA_SELLER,
+        "origin_id": ORIGEM_ID.get(cod), "priority": 3, "amount": 0,
+        "observations": "Aberta pelo Jarbas (IDM) em tempo real (%s). Origem: %s." % (motivo, rot),
+        "expected_close_date": None, "tags_uuids": tags, "sale_quote_form": orcamento_form(pid, FILA_PESSOA)})
+    chk = _don._req("GET", "crm/opportunity/" + o["uuid"])
+    if not chk.get("sale_quote_id"):
+        _don._req("POST", "sales-quotes", orcamento_form(pid, FILA_PESSOA, chk.get("id")))
+    print("[abertura] aberta %s %s %s" % (f10[-4:], rot, "REATIV" if reat else "LEADS"), flush=True)
+    return {"ok": True, "opp": o["uuid"], "criada": True, "pessoa": pid, "funil": "REATIVAÇÃO" if reat else "LEADS"}
+
+# ---------------------------------------------------------------- gatilhos
+def hook_radar(ccs):
+    alvos = []
+    for c in ccs or []:
+        ct = c.get("contact") or {}
+        if ct.get("type") == "professional":
+            continue
+        f = _cruz._fone(ct.get("phone") or c.get("identifier"))
+        if f:
+            alvos.append((f, ct.get("phone"), ct.get("name")))
+    if alvos:
+        threading.Thread(target=lambda: [processar(f, "radar", telefone=p, nome=n) for f, p, n in alvos], daemon=True).start()
+
+def hook_tintim(evt, body):
+    lead = body.get("lead") or body
+    ad = lead.get("ad") or body.get("ad") or {}
+    ph = lead.get("phone") or body.get("phone")
+    f = _cruz._fone(ph)
+    if ad.get("campaign_name"):
+        try:
+            _registra_campanha(ad, body)
+        except Exception as e:
+            print("[abertura] campanha erro:", repr(e)[:120], flush=True)
+    if evt in ("lead.create", "message.create", "lead_source.update") and f and ad.get("campaign_name"):
+        def _go():
+            import time
+            for _ in range(6):        # espera a conversa chegar no banco (radar 1 min)
+                r = processar(f, "tintim", ad=ad, telefone=("+" + re.sub(r"\D", "", str(ph))) if ph else None, nome=lead.get("name"))
+                if r.get("motivo") != "aguardando IA ou 2h":
+                    return
+                time.sleep(30)
+        threading.Thread(target=_go, daemon=True).start()
+
+def _registra_campanha(ad, body):
+    db = _fw._get_db()
+    nome = ad.get("campaign_name")
+    slug = re.sub(r"[^a-z0-9]+", "-", nome.lower()).strip("-")[:120]
+    ref = db.collection("escuta_campanhas").document(slug)
+    s = ref.get()
+    msg = body.get("message") if not body.get("from_me") else None
+    if s.exists:
+        d = s.to_dict() or {}
+        if msg and not d.get("frase"):
+            ref.set({"frase": msg[:200]}, merge=True)
+        return
+    tipo = "remarketing" if re.search(r"rmkt|reativa", nome, re.I) else "captacao"
+    ref.set({"nome": nome, "tipo": tipo, "frase": (msg or "")[:200], "visto_em": _now_utc().isoformat() + "Z",
+             "anuncio": ad.get("ad_name"), "etiqueta_servico": None})
+    try:
+        import diario as _d
+        _d.enviar("📣 Jarbas: campanha NOVA detectada no Meta: *%s* (%s). Frase do 1º lead: \"%s\". "
+                  "Os leads já estão sendo abertos no CRM. Me diga a etiqueta de serviço desta campanha." % (nome, tipo, (msg or "?")[:120]))
+    except Exception:
+        pass
+
+def varredura():
+    """2 min: lead que aguarda IA/2h + conciliacao TimTim x CRM."""
+    db = _fw._get_db()
+    agora = _now_utc()
+    try:
+        d = db.collection("escuta_indice").document("conversas").get().to_dict() or {}
+        it = d.get("itens") or []
+        if isinstance(it, str):
+            it = json.loads(it)
+        for x in it:
+            ct = x.get("contact") or {}
+            if ct.get("type") == "professional":
+                continue
+            cri = str(x.get("createdAt") or (x.get("conversation") or {}).get("createdAt") or "")
+            if cri[:19] < DESDE:
+                continue
+            f = _cruz._fone(ct.get("phone"))
+            if f:
+                processar(f, "varredura", telefone=ct.get("phone"), nome=ct.get("name"))
+    except Exception as e:
+        ST["ultimo_erro"] = "varredura: " + repr(e)[:150]
+    # conciliacao: lead de anuncio (TimTim) sem oportunidade ha 15 min
+    alertas = []
+    try:
+        desde = (agora - dt.timedelta(hours=24)).isoformat()
+        for s in db.collection("escuta_tintim").where("recebido_em", ">=", max(desde, DESDE)).stream():
+            x = s.to_dict() or {}
+            if x.get("evento") != "lead.create":
+                continue
+            b = x.get("payload") or {}
+            lead = b.get("lead") or b
+            f = _cruz._fone(lead.get("phone") or x.get("phone"))
+            if not f:
+                continue
+            r = db.collection("escuta_abertura").document(f).get()
+            if r.exists and (r.to_dict() or {}).get("opp"):
+                continue
+            mins = (agora - dt.datetime.fromisoformat(str(x.get("recebido_em")).replace("Z", "")[:19])).total_seconds() / 60
+            if mins >= 15:
+                alertas.append({"fone": f, "nome": lead.get("name"), "min": int(mins),
+                                "campanha": (lead.get("ad") or {}).get("campaign_name")})
+    except Exception as e:
+        ST["ultimo_erro"] = "conciliacao: " + repr(e)[:150]
+    ST.update({"ultima": agora.isoformat() + "Z", "alertas": alertas})
+    return dict(ST)
+
+def saude():
+    return {k: ST.get(k) for k in ("ultima", "abertas", "erros", "ultimo_erro")} | {"sem_oportunidade": ST.get("alertas")}
+
+def iniciar(sched):
+    if os.environ.get("ABERTURA_ON", "1") == "0":
+        return
+    import coletor as _col
+    _col.NOVIDADE_HOOKS.append(hook_radar)
+    _col.registrar_extra("abertura", saude)
+    if sched is not None:
+        sched.add_job(varredura, "interval", minutes=2)
+    print("[abertura] ligada (radar + tintim + varredura 2 min), desde %s" % DESDE, flush=True)

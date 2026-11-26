@@ -932,6 +932,9 @@ def saude():
         alertas.append("META_TOKEN com problema: %s" % (fontes["meta"]["probe"].get("erro") or fontes["meta"]["probe"].get("http")))
     if not fontes["tintim_api"]["probe"].get("ok"):
         alertas.append("TINTIM_TOKEN com problema: %s" % (fontes["tintim_api"]["probe"].get("erro") or fontes["tintim_api"]["probe"].get("http")))
+    _ab = fontes.get("abertura") or {}
+    if _ab.get("sem_oportunidade"):
+        alertas.append("Lead de trafego sem oportunidade ha 15+ min: %s" % ", ".join("%s (%s min)" % (x.get("nome") or x.get("fone"), x.get("min")) for x in _ab["sem_oportunidade"][:5]))
     _de = fontes.get("diario_envio") or {}
     if _de.get("ok") is False and _de.get("erro"):
         alertas.append("Diario NAO chegou no WhatsApp: %s" % _de.get("erro"))

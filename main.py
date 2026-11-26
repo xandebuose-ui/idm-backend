@@ -253,6 +253,11 @@ async def webhook_tintim(request: Request, k: str = ""):
                "payload": body}
         db.collection(coll).document(_tt_doc_id(evt, body)).set(doc)
         _TT_STATS["gravados"] += 1
+        try:
+            import abertura as _abert
+            _abert.hook_tintim(evt, body)
+        except Exception as _eab:
+            print("[abertura] hook tintim:", repr(_eab)[:120], flush=True)
     except Exception as e:
         _TT_STATS["erro_grava"] += 1
         _TT_STATS["ultimo_erro"] = str(e)[:200]
@@ -1183,6 +1188,8 @@ def _coletor_start():
         try:
             import donos as _donos      # 26/11 etapa 1: dono do lead + fila + nome padrao
             _donos.iniciar(_coletor._SCHED)
+            import abertura as _abert   # 26/11 etapa 2: abertura automatica em tempo real
+            _abert.iniciar(_coletor._SCHED)
         except Exception as _ed:
             print("[donos] nao iniciou:", repr(_ed)[:120], flush=True)
     except Exception as e:

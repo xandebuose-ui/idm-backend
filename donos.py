@@ -82,7 +82,37 @@ def _troca_dono(o, seller_id):
          "expected_close_date": o.get("expected_close_date"), "tags_uuids": o.get("tags_uuids") or []}
     _req("PUT", "crm/opportunity/" + o["uuid"], b)
     chk = _req("GET", "crm/opportunity/" + o["uuid"])
-    return (chk or {}).get("seller_id") == seller_id
+    ok = (chk or {}).get("seller_id") == seller_id
+    if ok and chk.get("sale_quote_id"):
+        try:
+            _sync_orc(chk["sale_quote_id"], _pessoa(seller_id))
+        except Exception as e:
+            print("[donos] sync orcamento:", repr(e)[:120], flush=True)
+    return ok
+
+_PESSOA = {96854: 10210062, 103957: 10928070, 96191: 10134578}
+def _pessoa(seller_id):
+    if seller_id not in _PESSOA:
+        _PESSOA[seller_id] = (_req("GET", "person/professional/%s" % seller_id) or {}).get("person_id")
+    return _PESSOA[seller_id]
+
+def _sync_orc(qid, pessoa):
+    q = _req("GET", "sales-quotes/" + qid)
+    if not isinstance(q, dict) or q.get("description") != "AGUARDANDO QUALIFICAÇÃO DO LEAD" or not pessoa:
+        return False
+    if q.get("seller_person_id") == pessoa:
+        return True
+    it = (q.get("items") or [{}])[0]
+    ks = ("item_id", "morph_id", "morph_type", "morph_credit", "name", "quantity", "professional_id", "unit_amount",
+          "minimum_unit_amount", "sale_price_type", "unit_discount_amount", "nominal_amount", "discount_amount",
+          "final_amount", "procedure_id", "teeth_name")
+    body = {"buyer_person_id": q["buyer_person_id"], "seller_person_id": pessoa, "description": q["description"],
+            "annotation": q.get("annotation"), "quote_date": q["quote_date"], "due_date": q["due_date"],
+            "type": q.get("type") or "custom", "items": [{k: it.get(k) for k in ks}], "combos": [], "status": "open",
+            "discount_amount": 0, "nominal_amount": 0, "final_amount": 0, "person_balance_withdraw_amount": 0,
+            "sale_quote_payment_options": []}
+    _req("PUT", "sales-quotes/" + qid, body)
+    return True
 
 def _renomeia(pid, novo):
     p = _req("GET", "person/lead/%s" % pid)
@@ -132,6 +162,14 @@ def rodar(motivo="poll"):
                             log.append({"tipo": "nome", "de": cust.get("name"), "para": novo, "fone": f10})
                     except Exception as e:
                         log.append({"tipo": "nome_erro", "fone": f10, "erro": repr(e)[:120]})
+            # orcamento provisorio para toda oportunidade NOVA de lead sem orcamento (gatilho do CE, equipe ou IDM)
+            if not o.get("sale_quote_id") and str(o.get("created_at") or "")[:19] >= os.environ.get("ABERTURA_DESDE", "2026-11-26T22:00:00"):
+                try:
+                    import abertura as _ab
+                    _req("POST", "sales-quotes", _ab.orcamento_form(o.get("customer_id"), _pessoa(o.get("seller_id")) or 10134578, o.get("id")))
+                    log.append({"tipo": "orcamento", "opp": o["uuid"], "nome": cust.get("name")})
+                except Exception as e:
+                    log.append({"tipo": "orcamento_erro", "opp": o["uuid"], "erro": repr(e)[:120]})
             if o.get("seller_id") != FILA_ID:
                 continue
             sid = _quem_atendeu(db, f10, o.get("created_at"), mapa) if f10 else None

@@ -100,7 +100,7 @@ def _meta(de, ate):
 
 # ------------------------------------------------------------------ classificacao (mesmas regras do relatorio manual)
 _REAT = re.compile(r"quero entender se meu p[oó]s", re.I)
-_RECLIQUE = re.compile(r"vi o an[uú]ncio|quais s[aã]o os procedimentos de p[oó]s", re.I)
+_RECLIQUE = re.compile(r"vi o an[uú]ncio|quais s[aã]o os procedimentos de p[oó]s|quero saber mais sobre o tratamento para flacidez", re.I)
 _DECL = {"instagram": ("mkt", "Direct/Instagram"), "google": ("mkt", "Google"), "site": ("mkt", "Site"),
          "indicacao_paciente": ("rel", None), "indicacao_cirurgiao": ("rel", None), "indicacao_outro": ("rel", None),
          "anuncio": ("trafego", None)}

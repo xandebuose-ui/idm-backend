@@ -1626,19 +1626,33 @@ def admin_etiquetas_rodar(aplicar: int = 0, x_idm_secret: str = Header(default="
 
 # ======================= PASSO 4 (30/10): aviso do cracha + comparacao banco x CliniChat =======================
 def _aviso_cracha_whatsapp():
-    """2x/dia: se o cracha vence em <=48h, manda 1 aviso por dia ao Xandao (o envio ainda funciona)."""
+    """9h05/13h05/18h05 (26/11): aviso do cracha no WhatsApp do Xandao.
+    72h a 24h: 1 aviso por dia. 24h ou menos: URGENTE a cada rodada. Vencido: nao da para enviar pela
+    CliniChat (canal morre junto) -> registra em escuta_alertas e o vigia externo (push + e-mail) cobra."""
     try:
         ti = _fw.token_info()
         hh = ti.get("expira_em_horas")
-        if hh is None or hh > 48 or ti.get("vencido"):
-            return
         db = _fw._get_db()
-        k = "cracha_" + _sp_now().date().isoformat()
+        agora = _sp_now()
+        if ti.get("vencido") or ti.get("nivel") == "sem_cracha":
+            db.collection("escuta_alertas").document("cracha_vencido_" + agora.date().isoformat()).set(
+                {"registrado_em": agora.isoformat(timespec="seconds"), "nivel": ti.get("nivel"), "horas": hh}, merge=True)
+            return
+        if hh is None or hh > 72:
+            return
+        urgente = hh <= 24
+        k = "cracha_" + agora.date().isoformat() + (("_%02dh" % agora.hour) if urgente else "")
         ref = db.collection("escuta_alertas").document(k)
         if ref.get().exists:
             return
-        r = _diario.enviar("⚠️ Jarbas: o crachá da CliniChat vence em %d h. Renove para o painel, o radar, as etiquetas e o Diário continuarem funcionando." % int(hh))
-        ref.set({"enviado_em": _sp_now().isoformat(timespec="seconds"), "ok": r.get("ok"), "horas": hh})
+        if urgente:
+            txt = ("🚨 URGENTE Jarbas: o crachá da CliniChat vence em %d h. Quando vencer o IDM PARA: painel, Diário, "
+                   "etiquetas e cadência das meninas. Abra a CliniChat no Clinic Expert e toque em Renovar IDM agora." % int(hh))
+        else:
+            txt = ("⚠️ Jarbas: o crachá da CliniChat vence em %d h. Renove (favorito Renovar IDM com a CliniChat aberta) "
+                   "para o painel, o radar, as etiquetas e o Diário continuarem funcionando." % int(hh))
+        r = _diario.enviar(txt)
+        ref.set({"enviado_em": agora.isoformat(timespec="seconds"), "ok": r.get("ok"), "erro": r.get("erro"), "horas": hh})
     except Exception as e:
         print("[cracha] aviso erro:", repr(e)[:120], flush=True)
 
@@ -1651,7 +1665,7 @@ except Exception:
 def _passo4_start():
     try:
         if _coletor._SCHED is not None:
-            _coletor._SCHED.add_job(_aviso_cracha_whatsapp, "cron", hour="9,18", minute=5)
+            _coletor._SCHED.add_job(_aviso_cracha_whatsapp, "cron", hour="9,13,18", minute=5)
     except Exception as e:
         print("[passo4] start erro:", e, flush=True)
 

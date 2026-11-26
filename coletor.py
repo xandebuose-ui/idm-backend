@@ -895,8 +895,25 @@ def saude():
     try:
         import diario as _dd
         fontes["diario_envio"] = dict(_dd.ENVIO)
-    except Exception:
-        pass
+        # 26/11: o ENVIO zera quando o Render reinicia; depois das 07h confere no banco se o Diario de ontem saiu
+        _ag = _utcnow() - dt.timedelta(hours=3)
+        if fontes["diario_envio"].get("ultimo_em") is None and _ag.hour >= 7:
+            _dia = (_ag.date() - dt.timedelta(days=1)).isoformat()
+            _db = _fw._get_db() if "_fw" in globals() else None
+            if _db is None:
+                import firebase_writer as _fwx
+                _db = _fwx._get_db()
+            _s = _db.collection(_dd.COLL).document(_dia).get() if _db else None
+            _v = (_s.to_dict() or {}) if (_s is not None and _s.exists) else {}
+            _st = _v.get("status")
+            _env = _v.get("envio") or {}
+            if _st == "enviado":
+                fontes["diario_envio"].update({"ok": True, "dia": _dia, "fonte": "banco"})
+            else:
+                fontes["diario_envio"].update({"ok": False, "dia": _dia, "fonte": "banco",
+                    "erro": "Diario de %s nao enviado (%s)" % (_dia, _env.get("erro") or _st or "nao gerado")})
+    except Exception as _e:
+        print("[saude] diario check erro:", repr(_e)[:120], flush=True)
     for nome, fn in _EXTRA.items():
         try:
             fontes[nome] = fn()

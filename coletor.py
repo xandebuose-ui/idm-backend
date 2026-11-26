@@ -566,7 +566,8 @@ def _backfill_run(dias):
 def _seller(o):
     s = o.get("seller") or o.get("responsible") or o.get("user") or o.get("owner")
     if isinstance(s, dict):
-        return s.get("name")
+        n = s.get("name")
+        return "Sem dona (fila)" if (n or "").strip().lower() == "alexandre buose" else n   # 26/11: fila, nunca dono
     return s if isinstance(s, str) else None
 
 def gravar_crm(opps, motivo="refresh"):

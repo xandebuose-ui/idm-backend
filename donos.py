@@ -1,0 +1,213 @@
+# -*- coding: utf-8 -*-
+"""
+IDM - ETAPA 1 (26/11/2026, aprovado pelo Xandao): DONO DO LEAD + FILA + NOME PADRAO.
+- Oportunidade aberta (funis LEADS e REATIVACAO) no nome da FILA (usuario Alexandre Buose, padrao dos
+  gatilhos do CE) passa para QUEM ATENDEU a conversa (1a mensagem da equipe com remetente identificado).
+- Fila = "Sem dona (fila)", nunca vendedora. Horario comercial (9h-20h): >15 min na fila -> aviso no
+  WhatsApp da Julia e da Isadora (1x por oportunidade) + item no "Atencao agora". Fora do horario: acumula
+  e as 9h15 vai um resumo do que segue na fila.
+- Cadastro de lead com emoji no nome: so emoji -> "Lead (DDD) NNNNN-NNNN"; com emoji -> emoji removido.
+Roda a cada 2 min. Auditoria em escuta_donos/{AAAA-MM-DD}; fila atual em escuta_fila/atual.
+"""
+import os, re, json, unicodedata, datetime as dt
+import urllib.request as _ur, urllib.error as _ue
+
+import firebase_writer as _fw
+import motor_cruzamento as _cruz
+
+FILA_ID = int(os.environ.get("FILA_SELLER_ID", "96191"))
+FILA_NOMES = {"alexandre buose", "dayane mafra", ""}
+PIPES = ("LEADS", "REATIV")
+SELLERS_FIXOS = {"julia ignácio": 96854, "isadora rodrigues santos": 103957}
+MAX_TROCAS = 40
+ST = {"ultima": None, "ok": None, "erro": None, "trocas": 0, "nomes": 0, "fila": 0, "avisos": 0}
+
+def _sp_now():
+    return dt.datetime.utcnow() - dt.timedelta(hours=3)
+
+def _req(method, path, body=None):
+    tok = _cruz._app_jwt()
+    if not tok:
+        raise RuntimeError("sem app_jwt")
+    data = json.dumps(body).encode() if body is not None else None
+    rq = _ur.Request(_cruz.INTERNAL + "/api/" + path.lstrip("/"), data=data, method=method, headers={
+        "Authorization": "Bearer " + tok, "User-Agent": _cruz.mf.UA, "Accept": "application/json",
+        "Content-Type": "application/json"})
+    with _ur.urlopen(rq, timeout=45) as r:
+        t = r.read().decode("utf-8", "ignore")
+        return json.loads(t) if t.strip().startswith(("{", "[")) else t
+
+def _emoji(s):
+    return any(unicodedata.category(c) == "So" or ord(c) >= 0x1F000 or c in "‍️" for c in (s or ""))
+
+def _limpa(s):
+    s = re.sub(r"[‍️]", "", s or "")
+    s = "".join(c for c in s if not (unicodedata.category(c) == "So" or ord(c) >= 0x1F000))
+    return re.sub(r"\s+", " ", s).strip()
+
+def _nome_padrao(nome, fone_e164):
+    if not _emoji(nome) and (nome or "").strip():
+        return None
+    limpo = _limpa(nome)
+    if re.search(r"[A-Za-zÀ-ÿ]", limpo):
+        return limpo
+    d = re.sub(r"\D", "", fone_e164 or "")
+    if d.startswith("55"):
+        d = d[2:]
+    if len(d) < 10:
+        return None
+    return "Lead (%s) %s-%s" % (d[:2], d[2:-4], d[-4:])
+
+def _quem_atendeu(db, fone10, desde_iso, mapa):
+    """1a mensagem da equipe (usuario humano identificado e que e vendedora) na conversa."""
+    ref = db.collection("escuta_conversas").document(fone10)
+    melhor = None
+    for col in ref.collections():
+        for m in col.stream():
+            d = m.to_dict() or {}
+            if d.get("de") != "equipe" or d.get("sender_type") != "users":
+                continue
+            nome = (d.get("remetente") or "").strip().lower()
+            if nome in FILA_NOMES or nome not in mapa:
+                continue
+            k = str(d.get("data") or "")
+            if melhor is None or k < melhor[0]:
+                melhor = (k, nome)
+    return mapa.get(melhor[1]) if melhor else None
+
+def _troca_dono(o, seller_id):
+    b = {"title": o.get("title"), "customer_id": o.get("customer_id"), "crm_pipeline_id": o.get("crm_pipeline_id"),
+         "crm_pipeline_stage_id": o.get("crm_pipeline_stage_id"), "seller_id": seller_id, "origin_id": o.get("origin_id"),
+         "priority": o.get("priority"), "amount": o.get("amount") or 0, "observations": o.get("observations"),
+         "expected_close_date": o.get("expected_close_date"), "tags_uuids": o.get("tags_uuids") or []}
+    _req("PUT", "crm/opportunity/" + o["uuid"], b)
+    chk = _req("GET", "crm/opportunity/" + o["uuid"])
+    return (chk or {}).get("seller_id") == seller_id
+
+def _renomeia(pid, novo):
+    p = _req("GET", "person/lead/%s" % pid)
+    if not isinstance(p, dict) or not p.get("name"):
+        return False
+    b = dict(p, name=novo, emergency_contacts=p.get("emergency_contacts") or [],
+             person_healthcare_companies=p.get("person_healthcare_companies") or [])
+    b.pop("first_name", None)
+    _req("PUT", "person/lead/%s" % pid, b)
+    return (_req("GET", "person/lead/%s" % pid) or {}).get("name") == novo
+
+def _parse(iso):
+    try:
+        x = dt.datetime.fromisoformat(str(iso).replace("Z", "+00:00")[:19])
+        return x - dt.timedelta(hours=3) if "Z" in str(iso) or "+00" in str(iso) or "T" in str(iso) else x
+    except Exception:
+        return None
+
+def rodar(motivo="poll"):
+    agora = _sp_now()
+    ST.update({"ultima": agora.isoformat(timespec="seconds"), "erro": None})
+    try:
+        db = _fw._get_db()
+        opps, err = _cruz._api_interna_all("api/crm/opportunity?per_page=100&search%5Bstatus%5D=active")
+        if err and not opps:
+            raise RuntimeError("lista CRM: %s" % err)
+        mapa = dict(SELLERS_FIXOS)
+        for o in opps or []:
+            s = o.get("seller") or {}
+            if isinstance(s, dict) and s.get("name") and o.get("seller_id") and o.get("seller_id") != FILA_ID:
+                mapa[s["name"].strip().lower()] = o["seller_id"]
+        log, fila, trocas, nomes = [], [], 0, 0
+        for o in opps or []:
+            pipe = (o.get("pipeline_name") or (o.get("pipeline") or {}).get("name") or "").upper()
+            if not pipe.startswith(PIPES) or o.get("is_discarded"):
+                continue
+            cust = o.get("customer") or {}
+            ph = (cust.get("phone") or {}).get("number") if isinstance(cust.get("phone"), dict) else cust.get("phone")
+            f10 = _cruz._fone(ph)
+            # nome padrao
+            if cust.get("entity_type") == "lead" and o.get("customer_id"):
+                novo = _nome_padrao(cust.get("name"), ph)
+                if novo and novo != cust.get("name") and nomes < MAX_TROCAS:
+                    try:
+                        if _renomeia(o["customer_id"], novo):
+                            nomes += 1
+                            log.append({"tipo": "nome", "de": cust.get("name"), "para": novo, "fone": f10})
+                    except Exception as e:
+                        log.append({"tipo": "nome_erro", "fone": f10, "erro": repr(e)[:120]})
+            if o.get("seller_id") != FILA_ID:
+                continue
+            sid = _quem_atendeu(db, f10, o.get("created_at"), mapa) if f10 else None
+            if sid and trocas < MAX_TROCAS:
+                try:
+                    if _troca_dono(o, sid):
+                        trocas += 1
+                        nome_v = next((k for k, v in mapa.items() if v == sid), str(sid))
+                        log.append({"tipo": "dono", "opp": o["uuid"], "nome": cust.get("name"), "fone": f10,
+                                    "pipeline": pipe, "para": nome_v})
+                        continue
+                except Exception as e:
+                    log.append({"tipo": "dono_erro", "opp": o["uuid"], "erro": repr(e)[:120]})
+            cri = _parse(o.get("created_at"))
+            mins = int((agora - cri).total_seconds() / 60) if cri else None
+            fila.append({"opp": o["uuid"], "nome": cust.get("name"), "fone": f10, "telefone": ph, "pipeline": pipe,
+                         "etapa": (o.get("stage") or {}).get("name"), "min_na_fila": mins,
+                         "criada": str(o.get("created_at"))})
+        db.collection("escuta_fila").document("atual").set({"itens": fila, "gerado_em": agora.isoformat(timespec="seconds")})
+        if log:
+            ref = db.collection("escuta_donos").document(agora.date().isoformat())
+            s = ref.get()
+            ant = (s.to_dict() or {}).get("itens", []) if s.exists else []
+            ref.set({"itens": (ant + [dict(x, em=agora.isoformat(timespec="seconds")) for x in log])[-800:]})
+        avisos = _avisos(db, fila, agora)
+        ST.update({"ok": True, "trocas": trocas, "nomes": nomes, "fila": len(fila), "avisos": avisos})
+        if trocas or nomes:
+            print("[donos] trocas=%d nomes=%d fila=%d" % (trocas, nomes, len(fila)), flush=True)
+        return dict(ST)
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        ST.update({"ok": False, "erro": repr(e)[:200]})
+        print("[donos] erro:", repr(e)[:200], flush=True)
+        return dict(ST)
+
+def _avisos(db, fila, agora):
+    import diario as _d
+    import cadencia as _cad
+    fones = [v for k, v in _cad.FONES.items() if k in ("julia", "isadora")]
+    if not fones:
+        return 0
+    enviados = 0
+    ref = db.collection("escuta_fila").document("avisos")
+    s = ref.get()
+    feitos = set((s.to_dict() or {}).get("opps", [])) if s.exists else set()
+    hoje = agora.date().isoformat()
+    resumo_feito = ((s.to_dict() or {}).get("resumo_dia") == hoje) if s.exists else False
+    comercial = 9 <= agora.hour < 20
+    novos = [x for x in fila if x["opp"] not in feitos and 15 <= (x.get("min_na_fila") or 0) <= 24 * 60]   # so lead recente; historico vai pro Atencao agora
+    if agora.hour == 9 and agora.minute >= 15 and not resumo_feito:
+        # 9h15: resumo do que chegou fora do horario e segue na fila
+        if fila:
+            txt = ["⏰ Jarbas: leads na FILA sem dona (chegaram fora do horário ou ninguém respondeu):"]
+            for x in fila[:15]:
+                txt.append("• %s · %s · %s" % (x.get("nome") or "?", x.get("telefone") or "", x.get("pipeline")))
+            txt.append("Quem responder primeiro vira a dona.")
+            for f in fones:
+                _d.enviar("\n".join(txt), f)
+            enviados += 1
+            feitos.update(x["opp"] for x in fila)
+        resumo_feito = True
+        novos = []
+    if os.environ.get("DONOS_AVISOS", "1") == "1" and comercial and novos:
+        txt = ["🚨 Jarbas: lead sem resposta há mais de 15 min (na fila, sem dona):"]
+        for x in novos[:10]:
+            txt.append("• %s · %s · %s · %s min" % (x.get("nome") or "?", x.get("telefone") or "", x.get("pipeline"), x.get("min_na_fila")))
+        txt.append("Quem responder primeiro vira a dona.")
+        for f in fones:
+            _d.enviar("\n".join(txt), f)
+        enviados += 1
+        feitos.update(x["opp"] for x in novos)
+    ref.set({"opps": sorted(feitos)[-2000:], "resumo_dia": hoje if resumo_feito else (s.to_dict() or {}).get("resumo_dia") if s.exists else None})
+    return enviados
+
+def iniciar(sched):
+    if sched is None or os.environ.get("DONOS_ON", "1") == "0":
+        return
+    sched.add_job(lambda: rodar("poll"), "interval", minutes=2)
+    print("[donos] agendado a cada 2 min", flush=True)

@@ -911,6 +911,16 @@ def _rodar_termometro(motivo="poll"):
         for _k in baldes:
             baldes[_k].sort(key=lambda x: (x.get("em_dia", False), x.get("pendencia") != "Lead esperando resposta",
                                            "" if not x.get("lt") else "~" + "".join(chr(255 - ord(ch)) for ch in x["lt"])))
+        try:   # 26/11: fila sem dona entra no "Atencao agora"
+            _fl = (__import__("firebase_writer")._get_db().collection("escuta_fila").document("atual").get().to_dict() or {}).get("itens") or []
+            for _x in _fl:
+                _m = _x.get("min_na_fila") or 0
+                if _m >= 15:
+                    atencao.append({"conv": None, "nome": _x.get("nome"), "telefone": _x.get("telefone"), "grupo": "fila",
+                                    "problema": "Na fila sem dona há %s (%s)" % (("%d min" % _m) if _m < 120 else ("%d h" % (_m // 60)) if _m < 2880 else ("%d dias" % (_m // 1440)), _x.get("pipeline")),
+                                    "dono": "Sem dona (fila)"})
+        except Exception as _efl:
+            print("[fila] atencao:", repr(_efl)[:100], flush=True)
         contagem = {k: len(v) for k, v in baldes.items()}
         pendentes = {k: sum(1 for x in v if not x.get("em_dia")) for k, v in baldes.items()}
         funil = contagem["quente"] + contagem["morno"] + contagem["frio"] + contagem["cross_sell"]
@@ -1170,6 +1180,11 @@ def _coletor_start():
         _cadencia.iniciar(_coletor._SCHED)
         import etiquetas as _etq
         _etq.iniciar(_coletor._SCHED)
+        try:
+            import donos as _donos      # 26/11 etapa 1: dono do lead + fila + nome padrao
+            _donos.iniciar(_coletor._SCHED)
+        except Exception as _ed:
+            print("[donos] nao iniciou:", repr(_ed)[:120], flush=True)
     except Exception as e:
         print("[passo3] falha ao iniciar:", e, flush=True)
     # 30/10: radar (msg nova -> termometro na hora) + ciclos proprios (nao dependem de alguem com o painel aberto)

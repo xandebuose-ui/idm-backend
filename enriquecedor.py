@@ -271,7 +271,8 @@ MOMENTOS = ["pediu_preco", "objecao_preco", "pediu_agendamento", "agendou_avalia
 ORIGENS_DECL = ["instagram", "anuncio", "google", "site", "indicacao_paciente", "indicacao_cirurgiao", "indicacao_outro",
                 "ja_e_cliente", "nao_declarou"]
 FALHAS = ["nao_perguntou_cidade_bairro", "passou_preco_fechado", "nao_conduziu_para_avaliacao", "demorou_a_responder",
-          "nao_retomou_lead_parado", "tom_frio_ou_robotico", "nao_perguntou_origem", "informacao_incorreta", "nenhuma"]
+          "nao_retomou_lead_parado", "tom_frio_ou_robotico", "nao_perguntou_origem", "informacao_incorreta",
+          "ofereceu_outra_coisa_no_lugar_da_avaliacao", "mensagem_com_erro_ou_truncada", "pos_op_sem_pergunta_cirurgia", "nenhuma"]
 
 _SCHEMA = {"type": "object", "properties": {
     "servicos": {"type": "array", "items": {"type": "string", "enum": SERVICOS}},
@@ -299,6 +300,10 @@ _SYSTEM = ("Voce le conversas de WhatsApp do Instituto Dayane Mafra (Barueri/Alp
            "3) preco: passar FAIXA/MEDIA de valores e dizer que a Avaliacao define o valor final. Dar faixa (ex.: R$1.100 a 1.600) "
            "e CORRETO. 'passou_preco_fechado' so quando deu UM valor unico de pacote/tratamento para lead sem avaliacao;\n"
            "4) proximo passo e a AVALIACAO (presencial ou online); 5) responder rapido e retomar lead parado; 6) tom acolhedor e humano.\n"
+           "Falhas extras (27/11): 'ofereceu_outra_coisa_no_lugar_da_avaliacao' quando a equipe ofereceu sessao, cortesia ou pacote como "
+           "proximo passo em vez da Avaliacao; 'mensagem_com_erro_ou_truncada' quando uma mensagem da equipe saiu cortada, sem sentido ou "
+           "com erro que atrapalha a leitura; 'pos_op_sem_pergunta_cirurgia' quando o lead e de pos-operatorio e a equipe nao perguntou "
+           "qual cirurgia fez nem quando.\n"
            "Se a IDENTIDADE informada for 'cliente' e a conversa for logistica do que ela ja tem (agendar/remarcar sessao, duvida do "
            "tratamento em curso), use abordagem_nota='nao_se_aplica' e abordagem_falhas=['nenhuma'] - a regua de captacao NAO se aplica. "
            "Ignore mensagens automaticas. Se a equipe quase nao falou, use 'sem_dados'.\n"

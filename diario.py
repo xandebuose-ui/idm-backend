@@ -1,3 +1,4 @@
+import json
 # -*- coding: utf-8 -*-
 """
 IDM - DIARIO 06h45 (passo 3 da SPEC-Coletor-Unico, 30/10/2026). ADITIVO. MODO PREVIA.
@@ -83,6 +84,14 @@ def _raw_stage(o):
     except Exception:
         return None, None
 
+def _fin(o):
+    """Dia (SP) em que a oportunidade foi fechada (finished_at). Edicao posterior nao conta (27/11)."""
+    try:
+        r = json.loads(o.get("raw") or "{}") or {}
+    except Exception:
+        r = {}
+    return _dia_ce(r.get("finished_at")) if r.get("finished_at") else None
+
 def _funis(crm, d, db):
     """{pipeline: [(etapa, qtd, ordem, fechado)]} + foto do dia gravada + foto anterior para a variacao."""
     por = {}
@@ -159,10 +168,11 @@ def gerar(dia=None, gravar=True):
     cpl = (gasto / trafego) if trafego else None
 
     # ---- orcamentos / vendas / perdidos / agendamentos
-    orc_d = [v for v in vendas if _dia_ce(v.get("data")) == d]
+    orc_d = [v for v in vendas if _dia_ce(v.get("data")) == d and not (int(v.get("valor_centavos") or 0) == 0 and any(
+        "AGUARDANDO QUALIFICA" in str((i or {}).get("nome") or "").upper() for i in (v.get("itens") or []) if isinstance(i, dict)))]
     ganhos_d = [v for v in vendas if v.get("status") == "won" and (_dia_ce(v.get("atualizado_em_ce")) == d or _dia_ce(v.get("data")) == d)]
     itens = Counter(i.get("nome") for v in ganhos_d for i in (v.get("itens") or []) if isinstance(i, dict) and i.get("nome"))
-    perd_d = [o for o in crm if _dia_ce(o.get("atualizado_em_ce")) == d and "perdido" in str(o.get("estagio") or "").lower()]
+    perd_d = [o for o in crm if (_fin(o) or _dia_ce(o.get("atualizado_em_ce"))) == d and "perdido" in str(o.get("estagio") or "").lower()]
     ag_pres = ag_on = 0
     try:
         bks = _pm._bookings(d, d)
@@ -296,7 +306,7 @@ def gerar(dia=None, gravar=True):
                 var = " (%s%d)" % ("+" if dlt > 0 else "", dlt) if dlt else " (0)"
             T.append("%d · %s · %s%s" % (v[0], et, _pct(v[0], tot), var))
         fech_d = Counter(o.get("estagio") for o in crm if (o.get("pipeline") or "?") == pz
-                         and _dia_ce(o.get("atualizado_em_ce")) == d and (ets.get(o.get("estagio")) or [0, 0, False])[2])
+                         and _fin(o) == d and (ets.get(o.get("estagio")) or [0, 0, False])[2])
         if fech_d:
             T.append("_Fechados no dia_")
             for et, n in fech_d.most_common():
@@ -416,6 +426,11 @@ def iniciar(sched):
         return
     sched.add_job(lambda: gerar_e_enviar(), "cron", hour=6, minute=45)
     sched.add_job(lembrete_janela, "cron", hour=20, minute=0)
+    try:
+        import relatorio_vendas as _rv
+        _rv.iniciar(sched)
+    except Exception as _ex:
+        print("[diario] alinhamento nao agendado:", _ex, flush=True)
     print("[diario] agendado 06h45 (gera + envia pelo CliniChat=%s)" % DIARIO_ENVIO, flush=True)
 
 
@@ -650,6 +665,23 @@ def gerar_e_enviar():
                       "erro": "falha ao GERAR o diario: %s" % repr(ex)[:160]})
         print("[diario] erro ao gerar:", _tb.format_exc(), flush=True)
         return {"ok": False, "erro": repr(ex)[:200]}
+    if DIARIO_ENVIO and r.get("ok") and os.environ.get("DIARIO_V3", "1") == "1":
+        try:
+            import relatorio_vendas as _rv
+            M = _rv.montar(r["dia"])
+            e = enviar(_rv.mensagem1(r, M))
+            e2 = enviar(_rv.narrativa(r["dia"]))
+            e = dict(e, narrativa={"ok": e2.get("ok"), "erro": e2.get("erro")})
+        except Exception as _ex:
+            import traceback as _tb
+            print("[diario] v3 falhou, mandando o antigo:", _tb.format_exc(), flush=True)
+            e = dict(enviar(r["texto"]), v3_erro=repr(_ex)[:160])
+        try:
+            _fw._get_db().collection(COLL).document(r["dia"]).set({"envio": e, "status": "enviado" if e.get("ok") else "falha_envio"}, merge=True)
+        except Exception:
+            pass
+        ENVIO["dia"] = r["dia"]
+        return r
     if DIARIO_ENVIO and r.get("ok"):
         ei = {}
         if os.environ.get("DIARIO_IMAGEM", "1") == "1":     # 30/10: imagem primeiro, texto completo logo abaixo

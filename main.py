@@ -1190,6 +1190,8 @@ def _coletor_start():
             _donos.iniciar(_coletor._SCHED)
             import abertura as _abert   # 26/11 etapa 2: abertura automatica em tempo real
             _abert.iniciar(_coletor._SCHED)
+            import agendados as _agd     # 26/11: envios agendados (cobranca 13h30, lembretes)
+            _agd.iniciar(_coletor._SCHED)
         except Exception as _ed:
             print("[donos] nao iniciou:", repr(_ed)[:120], flush=True)
     except Exception as e:

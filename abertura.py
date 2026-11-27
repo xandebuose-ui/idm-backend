@@ -362,7 +362,7 @@ def varredura():
     return dict(ST)
 
 def saude():
-    return {k: ST.get(k) for k in ("ultima", "abertas", "erros", "ultimo_erro")} | {"sem_oportunidade": ST.get("alertas")}
+    return {k: ST.get(k) for k in ("ultima", "abertas", "erros", "ultimo_erro")} | {"sem_oportunidade": ST.get("alertas"), "agenda": dict(ST_AG)}
 
 def iniciar(sched):
     if os.environ.get("ABERTURA_ON", "1") == "0":
@@ -372,4 +372,104 @@ def iniciar(sched):
     _col.registrar_extra("abertura", saude)
     if sched is not None:
         sched.add_job(varredura, "interval", minutes=2)
+        iniciar_agenda(sched)
     print("[abertura] ligada (radar + tintim + varredura 2 min), desde %s" % DESDE, flush=True)
+
+# ---------------------------------------------------------------- 26/11 noite: AGENDA (aprovado pelo Xandao)
+# Horario marcado na agenda para quem NAO e cliente e NAO tem oportunidade ativa -> abre oportunidade em
+# LEADS > Agendamento com orcamento provisorio. Fora: laser, unhas, cortesia/teste, sessao de pacote (credito),
+# cliente da base, cancelado. So eventos NOVOS: a 1a rodada so memoriza o que ja existe (sem retroativo).
+ST_AGENDAMENTO = 43890
+_AG_FORA = re.compile(r"depila|laser|unha|manicure|pedicure|cortesia|teste|poltrona|retoque", re.I)
+ST_AG = {"ultima": None, "abertas": 0, "puladas": 0, "erro": None, "semeado": None}
+
+def _ag_skip(det, nomes):
+    if nomes and all(_AG_FORA.search(n or "") for n in nomes):
+        return "laser/unhas/cortesia"
+    if any(i.get("morph_credit") for i in (det.get("items") or [])):
+        return "sessao de pacote"
+    return None
+
+def varredura_agenda():
+    db = _fw._get_db()
+    if not db:
+        return
+    hoje = (_now_utc() - dt.timedelta(hours=3)).date()
+    ini, fim = hoje - dt.timedelta(days=1), hoje + dt.timedelta(days=120)
+    try:
+        d = _don._req("GET", "calendar/fc-events?start=%s+00%%3A00%%3A00&end=%s+00%%3A00%%3A00&filters%%5Btype%%5D=all"
+                      % (ini.isoformat(), fim.isoformat()))
+        evs = [e for e in (d.get("events") or []) if e.get("type") == "consultation" and e.get("uuid")]
+        ref = db.collection("escuta_agenda_vista").document("estado")
+        s = ref.get()
+        vistos = set((s.to_dict() or {}).get("uuids") or []) if s.exists else set()
+        if not s.exists:
+            ref.set({"uuids": sorted(e["uuid"] for e in evs), "semeado_em": _now_utc().isoformat() + "Z"})
+            ST_AG.update({"ultima": _now_utc().isoformat() + "Z", "semeado": len(evs)})
+            return
+        novos = [e for e in evs if e["uuid"] not in vistos]
+        log = db.collection("escuta_abertura_agenda")
+        feitos = set()
+        for e in novos[:20]:
+            x = e.get("extendedProps") or {}
+            vistos.add(e["uuid"])
+            nomes = [c.get("name") for c in (x.get("consultationTypes") or [])]
+            motivo = None
+            if x.get("status") == "canceled":
+                motivo = "cancelado"
+            det = {}
+            if not motivo:
+                det = _don._req("GET", "event/" + e["uuid"])
+                det = det.get("data", det) if isinstance(det, dict) else {}
+                motivo = _ag_skip(det, nomes)
+            pid = (x.get("patient") or {}).get("id")
+            f10 = None
+            if not motivo and pid:
+                p = _don._req("GET", "person/%s" % pid)
+                f10 = _cruz._fone(str(((p or {}).get("phone") or {}).get("number") or ""))
+                if f10 and _cruz.classifica_identidade(f10) == "cliente":
+                    motivo = "cliente da base"
+            if not motivo and pid:
+                ops = _don._req("GET", "crm/opportunity?per_page=25&search%5Bstatus%5D=active&search%5Blead%5D%5B%5D=" + str(pid))
+                if [o for o in (ops.get("data") or []) if not o.get("is_discarded")]:
+                    motivo = "ja tem oportunidade ativa"
+            if not pid:
+                motivo = motivo or "sem paciente"
+            if not motivo and pid in feitos:
+                motivo = "ja aberta nesta rodada"
+            if motivo:
+                ST_AG["puladas"] += 1
+                log.document(e["uuid"]).set({"paciente": e.get("title"), "servicos": nomes, "data": e.get("start"),
+                                             "acao": "pulado", "motivo": motivo, "em": _now_utc().isoformat() + "Z"})
+                continue
+            serv = ", ".join(n for n in nomes if n)[:80] or "serviço"
+            o = _don._req("POST", "crm/opportunity", {
+                "title": ("Agendado · %s" % serv)[:120], "customer_id": pid, "crm_pipeline_id": PIPE_LEADS,
+                "crm_pipeline_stage_id": ST_AGENDAMENTO, "seller_id": FILA_SELLER, "origin_id": None, "priority": 3,
+                "amount": 0, "observations": "Aberta pelo Jarbas (IDM): horário marcado na agenda em %s sem oportunidade." % str(e.get("start"))[:16],
+                "expected_close_date": None, "tags_uuids": [], "sale_quote_form": orcamento_form(pid, FILA_PESSOA)})
+            uuid = (o or {}).get("uuid")
+            if uuid:
+                chk = _don._req("GET", "crm/opportunity/" + uuid)
+                if not chk.get("sale_quote_id"):
+                    _don._req("POST", "sales-quotes", orcamento_form(pid, FILA_PESSOA, chk.get("id")))
+                if f10:
+                    db.collection("escuta_abertura").document(f10).set({"ok": True, "opp": uuid, "criada": True, "pessoa": pid,
+                        "motivo": "agenda", "em": _now_utc().isoformat() + "Z"}, merge=True)
+                ST_AG["abertas"] += 1
+                feitos.add(pid)
+                print("[abertura] agenda: aberta %s (%s)" % (e.get("title"), serv), flush=True)
+            log.document(e["uuid"]).set({"paciente": e.get("title"), "servicos": nomes, "data": e.get("start"),
+                                         "acao": "aberta" if uuid else "erro", "opp": uuid, "resp": None if uuid else str(o)[:200],
+                                         "em": _now_utc().isoformat() + "Z"})
+        ref.set({"uuids": sorted(vistos)[-5000:]}, merge=True)
+        ST_AG.update({"ultima": _now_utc().isoformat() + "Z", "erro": None})
+    except Exception as ex:
+        ST_AG["erro"] = repr(ex)[:200]
+        print("[abertura] agenda erro: %r" % ex, flush=True)
+
+def iniciar_agenda(sched):
+    if sched is None or os.environ.get("ABERTURA_AGENDA_ON", "1") == "0":
+        return
+    sched.add_job(varredura_agenda, "interval", minutes=3)
+    print("[abertura] agenda ligada (3 min)", flush=True)

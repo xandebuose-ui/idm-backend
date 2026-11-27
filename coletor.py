@@ -935,6 +935,9 @@ def saude():
     _ab = fontes.get("abertura") or {}
     if _ab.get("sem_oportunidade"):
         alertas.append("Lead de trafego sem oportunidade ha 15+ min: %s" % ", ".join("%s (%s min)" % (x.get("nome") or x.get("fone"), x.get("min")) for x in _ab["sem_oportunidade"][:5]))
+    _agd = fontes.get("agendados") or {}
+    if _agd.get("falhas"):
+        alertas.append("Envio agendado NAO saiu no WhatsApp: %s" % ", ".join(_agd["falhas"][-3:]))
     _de = fontes.get("diario_envio") or {}
     if _de.get("ok") is False and _de.get("erro"):
         alertas.append("Diario NAO chegou no WhatsApp: %s" % _de.get("erro"))

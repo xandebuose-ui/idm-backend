@@ -1194,6 +1194,11 @@ def _coletor_start():
             _agd.iniciar(_coletor._SCHED)
         except Exception as _ed:
             print("[donos] nao iniciou:", repr(_ed)[:120], flush=True)
+        try:
+            import monitor_site as _msite   # 27/11: monitor do formulario do site (1 min, 06h-23h59)
+            _msite.iniciar(_coletor._SCHED)
+        except Exception as _ems:
+            print("[monitor_site] nao iniciou:", repr(_ems)[:120], flush=True)
     except Exception as e:
         print("[passo3] falha ao iniciar:", e, flush=True)
     # 30/10: radar (msg nova -> termometro na hora) + ciclos proprios (nao dependem de alguem com o painel aberto)

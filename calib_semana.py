@@ -130,6 +130,37 @@ _CANDS = ("{c}/{p}", "{c}/file/{p}", "{c}/files/{p}", "{c}/storage/{p}", "{c}/up
           "{c}/media/{p}", "{c}/file?path={q}", "{c}/files/download?path={q}", "{c}/storage/signed-url?path={q}",
           "{c}/conversation/file/{p}", "{c}/message/file/{p}", "{c}/conversation/messages/file?filePath={q}")
 
+_CANDS_MID = ("{c}/media/{m}", "{c}/whatsapp/media/{m}", "{c}/conversation/media/{m}", "{c}/message/media/{m}",
+              "{c}/messages/media/{m}", "{c}/media/download/{m}", "{c}/file/download/{m}", "{c}/attachment/{m}",
+              "{c}/conversation/messages/media/{m}", "{c}/conversation/messages/{i}/media", "{c}/message/{i}/media",
+              "{c}/message/{i}/file", "{c}/conversation/messages/download/{i}", "{c}/media/message/{i}")
+
+def sonda_media(n=1):
+    import urllib.request, urllib.error, motor_cruzamento as _cruz
+    tok = _fw.get_token(); out = []
+    for a in _audios_no_banco(1, 0)[:n]:
+        it, err = _achar_item(a["cid"], a["mid"])
+        if not it:
+            out.append({"erro": err}); continue
+        fm = it.get("fileMeta") or {}
+        mid_meta = fm.get("mediaId")
+        r = {"mediaId_formato": _mascara(str(mid_meta)), "tentativas": []}
+        for x in _CANDS_MID:
+            u = x.format(c=_cruz.CLINI, m=mid_meta, i=it.get("id"))
+            st = ct = nb = None
+            try:
+                req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0", "Authorization": "Bearer " + (tok or "")})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    st, ct = resp.status, resp.headers.get("Content-Type"); nb = len(resp.read(3000000))
+            except urllib.error.HTTPError as e:
+                st = e.code
+            except Exception as e:
+                st = repr(e)[:40]
+            r["tentativas"].append({"modelo": x, "status": st, "ctype": ct, "bytes": nb})
+        out.append(r)
+    ST["sonda_media"] = {"em": _c._iso(), "r": out}
+    return ST["sonda_media"]
+
 def sonda_audio(n=2):
     """Descobre como a CliniChat serve o arquivo do audio (filePath). Reporta so formato e status, sem dado."""
     import urllib.request, urllib.error, urllib.parse, motor_cruzamento as _cruz

@@ -1614,7 +1614,7 @@ def calibracao_sonda_audio():
     if _tm.time() - _SONDA["t"] < 180:
         return _cals.ST.get("sonda_audio") or {"aguarde": True}
     _SONDA["t"] = _tm.time()
-    return _cals.sonda_audio()
+    return {"filepath": _cals.sonda_audio(), "media": _cals.sonda_media()}
 
 @app.get("/calibracao/teste_audio")
 def calibracao_teste_audio():

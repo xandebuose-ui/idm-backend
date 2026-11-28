@@ -146,3 +146,28 @@ def anuncios(campanha_id=None, bruto=False):
         return {"ok": False, "http": e.code, "erro": body}
     except Exception as e:
         return {"ok": False, "erro": str(e)[:300]}
+
+# --- 28/11/2026: levantamento (so leitura) dos conjuntos de dados (pixel/dataset) para a devolucao de venda ---
+def datasets():
+    if not _tok():
+        return {"ok": False, "erro": "META_TOKEN ausente no ambiente"}
+    out = {}
+    for nome, path, campos in (
+        ("conta_pixels", "%s/adspixels" % ACT, "id,name,creation_time,last_fired_time,is_unavailable,data_use_setting,owner_business"),
+        ("eu", "me", "id,name"),
+    ):
+        try:
+            out[nome] = _get(path, {"fields": campos, "limit": 50})
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "ignore")[:600]
+            try: body = json.loads(body).get("error", {})
+            except Exception: pass
+            if isinstance(body, dict): body.pop("fbtrace_id", None)
+            out[nome] = {"erro_http": e.code, "erro": body}
+        except Exception as e:
+            out[nome] = {"erro": str(e)[:300]}
+    try:
+        out["permissoes"] = _get("me/permissions", {})
+    except Exception as e:
+        out["permissoes"] = {"erro": str(e)[:200]}
+    return {"ok": True, **out}

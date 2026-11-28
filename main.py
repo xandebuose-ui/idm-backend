@@ -278,6 +278,13 @@ def meta_anuncios(k: str = "", campanha: str = "", bruto: int = 0):
         raise HTTPException(status_code=401, detail="nao autorizado")
     return _meta.anuncios(campanha or None, bool(bruto))
 
+@app.get("/meta_datasets")
+def meta_datasets(k: str = ""):
+    """So leitura: conjuntos de dados (pixel/dataset) visiveis ao token do IDM. Protegido por chave."""
+    if not TINTIM_WEBHOOK_KEY or k != TINTIM_WEBHOOK_KEY:
+        raise HTTPException(status_code=401, detail="nao autorizado")
+    return _meta.datasets()
+
 @app.get("/meta_status")
 def meta_status():
     return _meta.status()

@@ -436,16 +436,10 @@ def _jwt_payload(tok):
         return {}
 
 
-@app.post("/ingest_cracha")
-async def ingest_cracha(request: Request):
-    # 31/10: renova o cracha do CliniChat SEM segredo (igual ao /ingest_app_jwt).
+def _validar_e_salvar_cracha(token, origem):
     # So guarda se: (1) e JWT do clinichat da clinica 57166, (2) a CliniChat aceita de verdade,
     # (3) nao e mais velho que o cracha guardado (nunca rebaixa a validade).
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    token = (body.get("token") or "").strip()
+    token = (token or "").strip()
     if not token.startswith("eyJ") or len(token) < 100:
         return {"ok": False, "motivo": "token invalido"}
     pl = _jwt_payload(token)
@@ -472,8 +466,144 @@ async def ingest_cracha(request: Request):
         return {"ok": False, "motivo": "CliniChat recusou", "status": e.code}
     except Exception as e:
         return {"ok": False, "motivo": str(e)[:100]}
-    saved = _fw.save_token(token, origem=body.get("origem") or "favorito")
+    saved = _fw.save_token(token, origem=origem or "favorito")
     return {"ok": bool(saved), "validado_na_clinichat": True, "cracha": _fw.token_info()}
+
+
+@app.post("/ingest_cracha")
+async def ingest_cracha(request: Request):
+    # 31/10: renova o cracha do CliniChat SEM segredo (igual ao /ingest_app_jwt).
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    return _validar_e_salvar_cracha(body.get("token"), body.get("origem"))
+
+
+# ---- 28/11: RENOVACAO AUTOMATICA do cracha (sem favorito, sem celular) ----
+# Achado de 28/11: GET api.clinicaexperts.com.br/api/professional com o app_jwt (Senha IDM) devolve
+# professional.clinic_permissions.clini_chat.jwt = cracha NOVO de 7 dias, gerado na hora.
+# Logo o backend renova sozinho enquanto o app_jwt valer. Passa pelas mesmas travas do favorito.
+CRACHA_AUTO_HORAS = float(os.environ.get("CRACHA_AUTO_HORAS", "120"))   # renova quando faltar <= isso
+CE_CLINIC_REF = os.environ.get("CE_CLINIC_REF", "6TQ4D")
+_CRACHA_AUTO = {"ultima_tentativa": None, "ultimo_ok": None, "resultado": None, "erro": None,
+                "renovacoes": 0, "falhas_seguidas": 0}
+_cracha_auto_lock = threading.Lock()
+
+def _buscar_cracha_no_ce():
+    import urllib.request as _u, urllib.error as _ue, json as _js
+    tok = _cruz._app_jwt()
+    if not tok:
+        return None, "sem app_jwt (Senha IDM) guardado"
+    tok = tok.strip().strip('"')
+    req = _u.Request("https://api.clinicaexperts.com.br/api/professional?clinic-reference=" + CE_CLINIC_REF,
+                     headers={"Authorization": "Bearer " + tok, "clinic-reference": CE_CLINIC_REF,
+                              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/129.0.0.0",
+                              "Accept": "application/json"})
+    try:
+        with _u.urlopen(req, timeout=25) as r:
+            data = _js.loads(r.read().decode("utf-8", "ignore") or "{}")
+    except _ue.HTTPError as e:
+        return None, "CE recusou a Senha IDM (HTTP %s)" % e.code
+    except Exception as e:
+        return None, "erro de rede: " + str(e)[:80]
+    try:
+        jwt = data["professional"]["clinic_permissions"]["clini_chat"]["jwt"]
+    except Exception:
+        jwt = None
+    if not jwt:   # plano B: procura em qualquer lugar da resposta
+        def _acha(o, d=0):
+            if d > 7 or not isinstance(o, (dict, list)):
+                return None
+            it = o.values() if isinstance(o, dict) else o
+            for v in it:
+                if isinstance(v, str) and v.startswith("eyJ") and _jwt_payload(v).get("aud") == "clinichat":
+                    return v
+                r2 = _acha(v, d + 1)
+                if r2:
+                    return r2
+            return None
+        jwt = _acha(data)
+    if not jwt:
+        return None, "resposta do CE sem cracha (formato mudou?)"
+    return jwt, None
+
+def _renovar_cracha_auto(motivo="poll", forcar=False):
+    if not _cracha_auto_lock.acquire(blocking=False):
+        return {"ok": False, "skip": "ja rodando"}
+    try:
+        agora = _sp_now()
+        if motivo == "poll" and agora.hour < 6:          # regra 30/10: nada das 00h as 06h
+            return {"ok": True, "skip": "pausa 00h-06h"}
+        ti = _fw.token_info()
+        hh = ti.get("expira_em_horas")
+        if not forcar and hh is not None and not ti.get("vencido") and hh > CRACHA_AUTO_HORAS:
+            return {"ok": True, "skip": "em dia (%.0fh)" % hh}
+        _CRACHA_AUTO["ultima_tentativa"] = agora.isoformat(timespec="seconds")
+        jwt, err = _buscar_cracha_no_ce()
+        res = _validar_e_salvar_cracha(jwt, "auto") if jwt else {"ok": False, "motivo": err}
+        _CRACHA_AUTO["resultado"] = {k: v for k, v in res.items() if k != "cracha"}
+        if res.get("ok"):
+            _CRACHA_AUTO["ultimo_ok"] = agora.isoformat(timespec="seconds")
+            _CRACHA_AUTO["erro"] = None
+            _CRACHA_AUTO["falhas_seguidas"] = 0
+            if not res.get("ja_estava_em_dia"):
+                _CRACHA_AUTO["renovacoes"] += 1
+            try:
+                _fw._get_db().collection("escuta_alertas").document("cracha_auto").set(
+                    {"ultimo_ok": _CRACHA_AUTO["ultimo_ok"], "erro": None, "origem": motivo}, merge=True)
+            except Exception:
+                pass
+        else:
+            _CRACHA_AUTO["erro"] = res.get("motivo")
+            _CRACHA_AUTO["falhas_seguidas"] += 1
+            try:
+                _fw._get_db().collection("escuta_alertas").document("cracha_auto").set(
+                    {"ultima_falha": agora.isoformat(timespec="seconds"), "erro": res.get("motivo")}, merge=True)
+            except Exception:
+                pass
+        print("[cracha_auto] %s -> %s" % (motivo, _CRACHA_AUTO["resultado"]), flush=True)
+        return {"ok": bool(res.get("ok")), **_CRACHA_AUTO, "cracha": _fw.token_info()}
+    except Exception as e:
+        _CRACHA_AUTO["erro"] = repr(e)[:120]
+        return {"ok": False, "erro": _CRACHA_AUTO["erro"]}
+    finally:
+        _cracha_auto_lock.release()
+
+_CRACHA_AUTO_MANUAL = {"t": 0.0}
+
+@app.get("/cracha_auto")
+def cracha_auto_status(renovar: bool = False):
+    # publico, sem PII. renovar=1 forca uma renovacao (no maximo 1 a cada 10 min).
+    import time as _t
+    if renovar and _t.time() - _CRACHA_AUTO_MANUAL["t"] > 600:
+        _CRACHA_AUTO_MANUAL["t"] = _t.time()
+        r = _renovar_cracha_auto("manual", forcar=True)
+        r.pop("cracha", None)
+    return {"auto": dict(_CRACHA_AUTO), "limite_horas": CRACHA_AUTO_HORAS, "cracha": _fw.token_info()}
+
+def _cracha_auto_agendar(tentativa=0):
+    # roda 40s depois do startup: o scheduler do coletor so existe depois que todos os startups rodaram
+    try:
+        _coletor.registrar_extra("cracha_auto", lambda: dict(_CRACHA_AUTO))
+        if _coletor._SCHED is None:
+            if tentativa < 10:
+                threading.Timer(30, lambda: _cracha_auto_agendar(tentativa + 1)).start()
+            else:
+                print("[cracha_auto] sem scheduler do coletor; usando o proprio", flush=True)
+                _s = BackgroundScheduler(timezone="America/Sao_Paulo")
+                _s.add_job(lambda: _renovar_cracha_auto("poll"), "cron", hour="6-23", minute=17)
+                _s.start()
+            return
+        _coletor._SCHED.add_job(lambda: _renovar_cracha_auto("poll"), "cron", hour="6-23", minute=17)
+        print("[cracha_auto] ligado: de hora em hora 06h-23h, renova com <= %.0fh" % CRACHA_AUTO_HORAS, flush=True)
+        _renovar_cracha_auto("startup")
+    except Exception as e:
+        print("[cracha_auto] nao iniciou:", repr(e)[:120], flush=True)
+
+@app.on_event("startup")
+def _cracha_auto_start():
+    threading.Timer(40, _cracha_auto_agendar).start()
 
 @app.get("/token_status")
 def token_status(_: bool = Depends(_auth)):
@@ -1721,10 +1851,10 @@ def _aviso_cracha_whatsapp():
             return
         if urgente:
             txt = ("🚨 URGENTE Jarbas: o crachá da CliniChat vence em %d h. Quando vencer o IDM PARA: painel, Diário, "
-                   "etiquetas e cadência das meninas. Abra a CliniChat no Clinic Expert e toque em Renovar IDM agora." % int(hh))
+                   "etiquetas e cadência das meninas. A renovação automática não conseguiu (provável Senha IDM vencida): renove a Senha IDM agora." % int(hh))
         else:
-            txt = ("⚠️ Jarbas: o crachá da CliniChat vence em %d h. Renove (favorito Renovar IDM com a CliniChat aberta) "
-                   "para o painel, o radar, as etiquetas e o Diário continuarem funcionando." % int(hh))
+            txt = ("⚠️ Jarbas: o crachá da CliniChat vence em %d h e a renovação automática não conseguiu (provável Senha IDM vencida). "
+                   "Renove a Senha IDM para o painel, o radar, as etiquetas e o Diário continuarem funcionando." % int(hh))
         r = _diario.enviar(txt)
         ref.set({"enviado_em": agora.isoformat(timespec="seconds"), "ok": r.get("ok"), "erro": r.get("erro"), "horas": hh})
     except Exception as e:

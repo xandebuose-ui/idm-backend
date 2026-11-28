@@ -15,6 +15,15 @@ _MAXTOK = int(os.environ.get("JARBAS_MAXTOK", "1200"))
 _CEREBRO_PATH = os.environ.get("JARBAS_CEREBRO", "jarbas_cerebro_v1.md")
 _CACHE_COLL = os.environ.get("JARBAS_CACHE_COLL", "jarbas_analises")
 
+SUGESTAO_HOOKS = []   # 27/11 calibracao: chamados com (conv_id, analise, last_date, meta) a cada analise entregue
+
+def _avisa(conv_id, analise, last_date, meta):
+    for h in list(SUGESTAO_HOOKS):
+        try:
+            h(conv_id, analise, last_date, meta)
+        except Exception as e:
+            print("[jarbas] hook erro:", repr(e)[:120], flush=True)
+
 _cerebro_cache = None
 def _cerebro():
     global _cerebro_cache
@@ -131,6 +140,7 @@ def analisar(conv_id, meta=None):
         return {"ok": False, "motivo": "sem conversa legivel", "conv_id": conv_id}
     cached = _cache_get(conv_id)
     if cached and cached.get("last_date") == last_date and cached.get("analise") and cached["analise"].get("temperatura"):
+        _avisa(conv_id, cached["analise"], last_date, meta)
         return {"ok": True, "cache": True, "conv_id": conv_id, **cached["analise"]}
     transcript = "\n".join(linhas[-60:])
     ctx = []
@@ -180,6 +190,7 @@ def analisar(conv_id, meta=None):
     analise = {k: str(parsed.get(k, "")).strip() for k in ("temperatura", "diagnostico", "conducao", "mensagem")}
     _cache_set(conv_id, {"analise": analise, "last_date": last_date,
                          "gerado_em": int(time.time()), "modelo": _MODEL})
+    _avisa(conv_id, analise, last_date, meta)
     return {"ok": True, "cache": False, "conv_id": conv_id, **analise}
 
 

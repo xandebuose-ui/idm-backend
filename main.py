@@ -1009,7 +1009,8 @@ def painel_analise(token: str, conv_id: str, nome: str = "", temperatura: str = 
     except Exception as e:
         ce = {"erro": str(e)[:80]}
     r = _jarbas.analisar(conv_id, {"nome": nome, "temperatura": temperatura,
-                                   "origem": identidade, "identidade": identidade, "ce": ce})
+                                   "origem": identidade, "identidade": identidade, "ce": ce,
+                                   "telefone": telefone, "_origem": "drawer"})
     if isinstance(r, dict):
         r["ce"] = ce
         try:  # 30/10: nota da abordagem (ficha viva) no drawer
@@ -1218,6 +1219,11 @@ def _coletor_start():
             print("[monitor_site] nao iniciou:", repr(_ems)[:120], flush=True)
     except Exception as e:
         print("[passo3] falha ao iniciar:", e, flush=True)
+    try:   # 27/11: calibracao do Jarbas (sugestao automatica + deteccao usei/ajustei/descartei + resultado)
+        import calibracao as _calib
+        _calib.iniciar(_coletor._SCHED, lambda: _TERM.get("result"), _cruz.contexto_ce)
+    except Exception as _ec:
+        print("[calib] nao iniciou:", repr(_ec)[:120], flush=True)
     # 30/10: radar (msg nova -> termometro na hora) + ciclos proprios (nao dependem de alguem com o painel aberto)
     try:
         _coletor.NOVIDADE_HOOKS.append(_radar_termometro)
@@ -1398,8 +1404,30 @@ def api_leads_tipo(telefone: str, tipo: str, authorization: str = Header(default
 @app.get("/api/leads/analise")
 def api_leads_analise(conv_id: str, nome: str = "", temperatura: str = "", identidade: str = "",
                       telefone: str = "", authorization: str = Header(default="")):
-    _usuario_leads(authorization)
-    return painel_analise(PANEL_TOKEN, conv_id, nome, temperatura, identidade, telefone)
+    uid, perfil = _usuario_leads(authorization)
+    r = painel_analise(PANEL_TOKEN, conv_id, nome, temperatura, identidade, telefone)
+    try:   # 27/11 calibracao: quem abriu o lead no termometro (sobre a sugestao vigente)
+        if isinstance(r, dict) and r.get("ok"):
+            import calibracao as _calib
+            _calib.registrar_uso(conv_id, "abriu", uid, perfil.get("name"))
+    except Exception as _eu:
+        print("[calib] abriu erro:", repr(_eu)[:100], flush=True)
+    return r
+
+@app.post("/api/leads/uso")
+def api_leads_uso(conv_id: str, evento: str, authorization: str = Header(default="")):
+    """27/11 calibracao: clique em 'Copiar mensagem' (evento=copiou). Sem esforco da vendedora."""
+    uid, perfil = _usuario_leads(authorization)
+    if evento not in ("copiou",):
+        raise HTTPException(status_code=400, detail="evento invalido")
+    import calibracao as _calib
+    return _calib.registrar_uso(conv_id, evento, uid, perfil.get("name"))
+
+@app.get("/calibracao/status")
+def calibracao_status():
+    """27/11: estado da calibracao do Jarbas (so contagens, sem PII)."""
+    import calibracao as _calib
+    return _calib.status()
 
 @app.post("/api/leads/tratar")
 def api_leads_tratar(conv_id: str, lt: str = "", desfazer: bool = False, authorization: str = Header(default="")):

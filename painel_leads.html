@@ -227,7 +227,7 @@ async function openLead(key,conv){
     const a=await api('/analise?conv_id='+encodeURIComponent(l.conv)+'&nome='+encodeURIComponent(l.nome||'')+'&identidade='+encodeURIComponent(l.identidade||'')+'&telefone='+encodeURIComponent(l.telefone||''),{cache:'no-store'}).then(r=>r.json());
     const jb=document.querySelector('.jar .jbody');
     if(!a.ok){jb.innerHTML='<div class=load>Sem análise: '+esc(a.motivo||'erro')+'</div>';return;}
-    window._msg=a.mensagem||'';
+    window._msg=a.mensagem||'';window._conv=l.conv;
     const ce=a.ce||{},ops=(ce.oportunidades||[]);
     let ceHtml='';
     if(ops.length||ce.tags||ce.annotation||ce.sem_tarefa){
@@ -261,7 +261,7 @@ async function tratar(conv,lt){
   try{await api('/tratar?conv_id='+encodeURIComponent(conv)+'&lt='+encodeURIComponent(lt||''),{method:'POST'});}catch(e){}
   closeDrawer();VIEW={};setTimeout(carrega,1500);
 }
-function cp(){navigator.clipboard.writeText(window._msg||'').then(()=>{const b=document.querySelector('.cp');if(b){b.textContent='✓ Copiado';setTimeout(()=>b.textContent='📋 Copiar mensagem',1500);}});}
+function cp(){if(APPMODE&&window._conv){api('/uso?conv_id='+encodeURIComponent(window._conv)+'&evento=copiou',{method:'POST'}).catch(()=>{});}navigator.clipboard.writeText(window._msg||'').then(()=>{const b=document.querySelector('.cp');if(b){b.textContent='✓ Copiado';setTimeout(()=>b.textContent='📋 Copiar mensagem',1500);}});}
 document.addEventListener('keydown',e=>{if(e.key=='Escape')closeDrawer();});
 carrega();setInterval(carrega,30000);
 </script></body></html>

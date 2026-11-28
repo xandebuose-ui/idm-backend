@@ -304,6 +304,13 @@ def texto_vendedora(M, v, para_gestao=False):
     T = ["*IDM · %s · %s %s*" % ("Alinhamento de " + NOME_V[v] if para_gestao else "Seu alinhamento, " + NOME_V[v],
                                  ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"][dd.weekday()], dd.strftime("%d/%m")),
          "_%d leads com ponto de ajuste · %d sem pendência. Vamos conversar no alinhamento da tarde._" % (len(fs), ok)]
+    try:   # 27/11: uso do termometro (calibracao do Jarbas) - cobrado todo dia no alinhamento
+        import calibracao as _calib
+        _bu = _calib.bloco_alinhamento(d, v)
+        if _bu:
+            T += [""] + _bu
+    except Exception as _eb:
+        print("[alinhamento] bloco uso erro:", repr(_eb)[:100], flush=True)
     msgs = []
     for b in (1, 2, 3):
         bl = [f for f in fs if f["bloco"] == b]

@@ -267,7 +267,7 @@ def _registra_campanha(ad, body):
     slug = chave_campanha(nome)
     ref = db.collection("escuta_campanhas").document(slug)
     s = ref.get()
-    msg = body.get("message") if not body.get("from_me") else None
+    msg = None   # 28/11: frase vem SO do Meta (meta_monitor); mensagem de lead nunca vira frase de campanha
     anuncio = ad.get("ad_name")
     d = (s.to_dict() or {}) if s.exists else {}
     nova = not s.exists
@@ -291,7 +291,13 @@ def _registra_campanha(ad, body):
         upd["anuncios"] = sorted(a for a in anuncios if a)
     if upd:
         ref.set(upd, merge=True)
-    if (nova or anuncio_novo) and (msg or nova):
+    if nova or anuncio_novo:   # 28/11: nome novo no TimTim so dispara uma leitura imediata do Meta (quem decide e o Meta)
+        try:
+            import meta_monitor as _mm
+            threading.Thread(target=lambda: _mm.rodar("tintim"), daemon=True).start()
+        except Exception:
+            pass
+    if False and (nova or anuncio_novo):   # 28/11: aviso de campanha/anuncio novo saiu daqui; quem avisa e o meta_monitor (fonte Meta)
         tipo = upd.get("tipo") or d.get("tipo")
         rot = upd.get("etiqueta_servico") or d.get("etiqueta_servico") or "a definir pela 1ª frase"
         txt = ("📣 Jarbas: %s no ar.\nCampanha: %s (%s)\nAnúncio: %s\nFrase: \"%s\"\nJá cadastrei no IDM e no CRM; os leads entram com oportunidade, orçamento provisório e etiquetas (Trafego Pago Meta + %s). Nada para você fazer."

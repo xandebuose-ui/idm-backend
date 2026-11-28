@@ -45,6 +45,9 @@ def _sem_travessao(s):
 
 # ================================================================ teste de audio (sem PII)
 def _url_midia(item):
+    fm = item.get("fileMeta") if isinstance(item.get("fileMeta"), dict) else {}
+    if isinstance(fm.get("url"), str) and fm["url"].lower().startswith("http"):
+        return fm["url"], "fileMeta.url"
     for k in ("content", "fileUrl", "mediaUrl", "url", "file", "media", "attachmentUrl", "link"):
         v = item.get(k)
         if isinstance(v, dict):
@@ -76,7 +79,10 @@ def baixar_audio(cid, mid, limite_bytes=25 * 1024 * 1024):
     if not it:
         return None, {"erro": err}
     url, campo = _url_midia(it)
-    info = {"campo": campo, "chaves": sorted(k for k in it.keys())[:30], "tipo": it.get("type"),
+    import urllib.parse as _up
+    _fm = it.get("fileMeta") if isinstance(it.get("fileMeta"), dict) else {}
+    info = {"campo": campo, "host": (_up.urlparse(url).netloc if url else None), "mime": _fm.get("mime"), "size_meta": _fm.get("size"),
+            "chaves": sorted(k for k in it.keys())[:30], "tipo": it.get("type"),
             "tem_transcricao_ce": bool((it.get("audioTextContent") or "").strip())}
     if not url:
         return None, dict(info, erro="sem_url")
@@ -172,8 +178,7 @@ def teste_audio():
         if t:
             idade = round((_utc() - t).total_seconds() / 86400.0, 1)
         out.append({"idade_dias": idade, "baixou": bool(data), "tem_transcricao_banco": a["tem_transcricao_banco"],
-                    **{k: info.get(k) for k in ("status", "ctype", "bytes", "campo", "com_auth", "erro", "tipo", "tem_transcricao_ce")},
-                    "chaves_msg": info.get("chaves")})
+                    **{k: info.get(k) for k in ("status", "ctype", "bytes", "campo", "host", "mime", "size_meta", "com_auth", "erro", "tipo", "tem_transcricao_ce")}})
     ST["teste_audio"] = {"em": _c._iso(), "resultados": out,
                          "ok_recente": any(x["baixou"] for x in out if (x["idade_dias"] or 0) < 25),
                          "ok_antigo": any(x["baixou"] for x in out if (x["idade_dias"] or 0) >= 25)}

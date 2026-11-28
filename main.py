@@ -1616,6 +1616,15 @@ def calibracao_sonda_audio():
     _SONDA["t"] = _tm.time()
     return _cals.sonda_audio()
 
+@app.get("/calibracao/teste_audio")
+def calibracao_teste_audio():
+    """28/11: baixa audios do banco (recente e antigo) e reporta so status/tamanho/idade/host. 1x a cada 3 min."""
+    import time as _tm, calib_semana as _cals
+    if _tm.time() - _SONDA["t"] < 180:
+        return _cals.ST.get("teste_audio") or {"aguarde": True}
+    _SONDA["t"] = _tm.time()
+    return _cals.teste_audio()
+
 @app.get("/calibracao/status")
 def calibracao_status():
     """27/11: estado da calibracao do Jarbas (so contagens, sem PII)."""

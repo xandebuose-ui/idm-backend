@@ -20,6 +20,7 @@ import calibracao as _c
 
 COLL_SUG = _c.COLL_SUG
 COLL_RES = "jarbas_calibracao"
+VERSAO = "v2"          # 28/11 21h: v1 da previa/lote saiu com tool_choice recusado -> refaz
 MODELO = os.environ.get("JARBAS_MODEL", "claude-sonnet-5-5")
 TETO_PREVIA_USD = float(os.environ.get("CALIB_TETO_PREVIA_USD", "5"))
 TETO_LOTE_USD = float(os.environ.get("CALIB_TETO_BACKFILL_USD", "15"))
@@ -271,8 +272,8 @@ def _params(tr, nome):
                 system=[{"type": "text", "text": _jb._system_analise(), "cache_control": {"type": "ephemeral"}}],
                 tools=[{"name": "analise", "description": "Registra o resultado no formato exigido. Use SEMPRE esta ferramenta.",
                         "input_schema": _SCHEMA}],
-                tool_choice={"type": "tool", "name": "analise"},
-                messages=[{"role": "user", "content": user}])
+                tool_choice={"type": "auto"},          # Sonnet 5.5 recusa tool_choice=tool (visto em 28/11)
+                messages=[{"role": "user", "content": user + "\n\nResponda usando a ferramenta 'analise'."}])
 
 def _custo(u):
     if u is None:
@@ -285,7 +286,12 @@ def _extrair(msg):
     for b in msg.content:
         if getattr(b, "type", None) == "tool_use" and isinstance(getattr(b, "input", None), dict):
             return {k: str(b.input.get(k, "")).strip() for k in ("temperatura", "diagnostico", "conducao", "mensagem")}
-    return None
+    try:
+        import jarbas as _jb
+        j = _jb._parse_json("".join(getattr(b, "text", "") for b in msg.content))
+        return {k: str(j.get(k, "")).strip() for k in ("temperatura", "diagnostico", "conducao", "mensagem")}
+    except Exception:
+        return None
 
 def _sid_bf(cid, t):
     return "bf_%s_%s" % (cid, t.strftime("%Y%m%d%H%M%S"))
@@ -361,7 +367,7 @@ def backfill_lote_enviar(ini, fim, teto_usd=TETO_LOTE_USD, custo_medio=0.011):
     b = cli.messages.batches.create(requests=reqs)
     _db().collection(_c.COLL_EST).document("backfill_lote").set(
         {"batch_id": b.id, "enviado_em": _c._iso(), "n": len(reqs), "cortados_pelo_teto": cortados,
-         "mapa": json.dumps(mapa), "estado": "enviado"})
+         "mapa": json.dumps(mapa), "estado": "enviado", "versao": VERSAO})
     ST["backfill"].update({"estado": "lote_enviado", "lote_n": len(reqs), "cortados": cortados})
     return {"ok": True, "batch_id": b.id, "n": len(reqs), "cortados": cortados}
 
@@ -595,11 +601,15 @@ def resumo(ini_d=None, fim_d=None, enviar=False, previa=False):
                        "situacao_hoje_dos_leads": dict(N["situacao"]), "casos": _casos(N["sugs"])}
             msg = cli.messages.create(model=MODELO, max_tokens=3000, system=_SYS_Q,
                                       tools=[{"name": "resumo", "description": "Registra o resumo.", "input_schema": _SCH_Q}],
-                                      tool_choice={"type": "tool", "name": "resumo"},
-                                      messages=[{"role": "user", "content": json.dumps(payload, ensure_ascii=False, default=str)[:150000]}])
+                                      tool_choice={"type": "auto"},
+                                      messages=[{"role": "user", "content": json.dumps(payload, ensure_ascii=False, default=str)[:150000]
+                                                 + "\n\nResponda usando a ferramenta 'resumo'."}])
             for b in msg.content:
                 if getattr(b, "type", None) == "tool_use":
                     Q = dict(b.input)
+            if not Q:
+                import jarbas as _jb
+                Q = _jb._parse_json("".join(getattr(b, "text", "") for b in msg.content))
             N["custo_semana_usd"] = round(N["custo_semana_usd"] + _custo(getattr(msg, "usage", None)), 2)
         except Exception as e:
             Q = {"erro": repr(e)[:140]}
@@ -643,7 +653,7 @@ def partes(texto, lim=3500):
 def formatar(ini_d, fim_d, N, Q, props, ant, previa):
     L = ["*IDM · Calibração do Jarbas · %s a %s*%s" % (ini_d.strftime("%d/%m"), fim_d.strftime("%d/%m"), " (PRÉVIA)" if previa else "")]
     if previa:
-        L.append("_Prévia com sugestões recriadas pelo Jarbas para esta semana. O uso do termômetro só é medido desde 28/11._")
+        L.append("_Esta substitui a prévia das 20h23, que saiu incompleta. Sugestões recriadas pelo Jarbas para esta semana; o uso do termômetro só é medido desde 28/11._")
     if Q.get("decisoes"):
         L += ["", "🎯 *DECISÕES DA SEMANA*"] + ["%d. %s" % (i + 1, d) for i, d in enumerate(Q["decisoes"][:3])]
     L += ["", "📊 *NÚMEROS*"]
@@ -700,9 +710,10 @@ def formatar(ini_d, fim_d, N, Q, props, ant, previa):
 def _previa_job():
     ref = _db().collection(_c.COLL_EST).document("previa_28nov")
     try:
-        if (ref.get().to_dict() or {}).get("estado") == "enviada":
+        _pv = ref.get().to_dict() or {}
+        if _pv.get("estado") == "enviada" and _pv.get("versao") == VERSAO:
             ST["previa"]["estado"] = "ja_feita"; return
-        ref.set({"estado": "rodando", "inicio": _c._iso()})
+        ref.set({"estado": "rodando", "inicio": _c._iso(), "versao": VERSAO})
         ST["previa"]["estado"] = "teste_audio"
         try:
             teste_audio()
@@ -759,8 +770,16 @@ def importar_reais():
 def _lote_job():
     """Depois da previa: manda o resto do periodo (02/10 ate 7 dias atras) pela Batch API."""
     ref = _db().collection(_c.COLL_EST).document("backfill_lote")
-    if (ref.get().to_dict() or {}).get("estado") in ("enviado", "coletado"):
+    _lt = ref.get().to_dict() or {}
+    if _lt.get("estado") in ("enviado", "coletado") and _lt.get("versao") == VERSAO:
         return
+    if _lt.get("estado") == "enviado" and _lt.get("batch_id"):
+        try:
+            import anthropic
+            anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"]).messages.batches.cancel(_lt["batch_id"])
+        except Exception as e:
+            print("[calib-bf] cancelar lote antigo:", repr(e)[:100], flush=True)
+        ref.set({"estado": "cancelado", "cancelado_em": _c._iso()}, merge=True)
     fim = _utc() - dt.timedelta(days=7)
     ini = dt.datetime(2026, 10, 2, tzinfo=dt.timezone.utc)
     try:

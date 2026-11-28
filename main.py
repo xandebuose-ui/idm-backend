@@ -1396,6 +1396,8 @@ def _coletor_start():
     try:   # 27/11: calibracao do Jarbas (sugestao automatica + deteccao usei/ajustei/descartei + resultado)
         import calibracao as _calib
         _calib.iniciar(_coletor._SCHED, lambda: _TERM.get("result"), _cruz.contexto_ce)
+        import calib_semana as _cals     # 28/11: backfill + resumo de segunda 07h + previa
+        _cals.iniciar(_coletor._SCHED)
     except Exception as _ec:
         print("[calib] nao iniciou:", repr(_ec)[:120], flush=True)
     # 30/10: radar (msg nova -> termometro na hora) + ciclos proprios (nao dependem de alguem com o painel aberto)
@@ -1597,11 +1599,24 @@ def api_leads_uso(conv_id: str, evento: str, authorization: str = Header(default
     import calibracao as _calib
     return _calib.registrar_uso(conv_id, evento, uid, perfil.get("name"))
 
+@app.post("/api/leads/feedback")
+def api_leads_feedback(conv_id: str, voto: int, motivo: str = "", texto: str = "", authorization: str = Header(default="")):
+    """28/11: 👍/👎 opcional da vendedora sobre a sugestao do Jarbas (+ motivo rapido e texto livre opcional)."""
+    uid, perfil = _usuario_leads(authorization)
+    import calibracao as _calib
+    return _calib.registrar_feedback(conv_id, 1 if voto else 0, motivo, texto, uid, perfil.get("name"))
+
 @app.get("/calibracao/status")
 def calibracao_status():
     """27/11: estado da calibracao do Jarbas (so contagens, sem PII)."""
     import calibracao as _calib
-    return _calib.status()
+    out = _calib.status()
+    try:
+        import calib_semana as _cals
+        out["semana"] = _cals.status()
+    except Exception as _e:
+        out["semana"] = {"erro": repr(_e)[:100]}
+    return out
 
 @app.post("/api/leads/tratar")
 def api_leads_tratar(conv_id: str, lt: str = "", desfazer: bool = False, authorization: str = Header(default="")):

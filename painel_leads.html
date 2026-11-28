@@ -98,6 +98,7 @@ footer{margin:28px 0 14px;font-size:.76rem;color:var(--muted);text-align:center}
 .block p{margin:0;font-size:.92rem;white-space:pre-wrap}
 .msg{background:var(--surface-2);border-left:3px solid var(--brand);border-radius:8px;padding:11px 13px;font-size:.92rem;white-space:pre-wrap}
 .msg .lab{font-size:.72rem;color:var(--muted);font-weight:700;display:block;margin-bottom:4px}
+.fb{margin-top:10px;font-size:.82rem;color:var(--muted)}.fb button{margin:3px 4px 0 0;border:1px solid #ddd;background:#fff;border-radius:8px;padding:5px 9px;font:inherit;cursor:pointer}.fb button.on{border-color:var(--brand);font-weight:700}.fb textarea{display:block;width:100%;margin-top:6px;min-height:54px;border:1px solid #ddd;border-radius:8px;padding:6px;font:inherit}
 .cp{margin-top:10px;background:var(--brand);color:#fff;border:0;border-radius:10px;padding:10px 15px;font:inherit;font-weight:700;cursor:pointer}
 .cp:active{opacity:.8}
 .load{color:var(--muted);font-size:.9rem;padding:22px 0;text-align:center}
@@ -245,7 +246,7 @@ async function openLead(key,conv){
       notaHtml='<div class=cebox><div class=cet>⭐ Nota da abordagem'+(fx.atendente?' · '+esc(fx.atendente):'')+'</div><div class=cerow><b style="font-size:1.25rem;color:'+cor+'">'+String(fx.nota).replace('.',',')+'/6</b></div>'+(falt.length?'<div class=cerow>Faltou: '+esc(falt.join(' · '))+'</div>':'<div class=cerow>Nada faltou. 👏</div>')+'</div>';}
     jb.innerHTML=ceHtml+notaHtml+'<div class=block><div class=t>Diagnóstico</div><p>'+esc(a.diagnostico)+'</p></div>'+
       '<div class=block><div class=t>Próxima condução</div><p>'+esc(a.conducao)+'</p></div>'+
-      '<div class=block><div class=t>Sugestão de mensagem</div><div class=msg><span class=lab>Pronta pra enviar · método Instituto</span>'+esc(a.mensagem)+'</div><button class=cp onclick="cp()">📋 Copiar mensagem</button></div>'+
+      '<div class=block><div class=t>Sugestão de mensagem</div><div class=msg><span class=lab>Pronta pra enviar · método Instituto</span>'+esc(a.mensagem)+'</div><button class=cp onclick="cp()">📋 Copiar mensagem</button>'+(APPMODE?'<div class=fb id=fb>Gostou da sugestão? <button onclick="fb(1)">👍</button><button onclick="fb(0)">👎</button></div>':'')+'</div>'+
       (a.cache?'<div class=load style="text-align:left;padding:4px 0">(análise em cache)</div>':'')+
       (EU.gestao?'<div class=nlead>Não é lead? (só gestão) <div>'+[['fornecedor_parceiro','Fornecedor / parceiro'],['equipe_interna','Equipe'],['teste_interno','Teste'],['spam','Spam']].map(([k,v])=>'<button onclick="naoLead(\''+esc(l.telefone||'')+'\',\''+k+'\',\''+v+'\')">'+v+'</button>').join('')+'</div></div>':'')+
       '<div><button class=btn-trat onclick="tratar(\''+l.conv+'\',\''+(l.lt||'')+'\')">✓ Já fiz o próximo passo no CRM</button><div style="font-size:.74rem;color:var(--muted);margin-top:6px">O sistema confere no CRM em até 15 min. Vale tarefa com data ou agendamento. Se não achar, o lead volta para "precisa de ação".</div></div>';
@@ -261,6 +262,14 @@ async function tratar(conv,lt){
   try{await api('/tratar?conv_id='+encodeURIComponent(conv)+'&lt='+encodeURIComponent(lt||''),{method:'POST'});}catch(e){}
   closeDrawer();VIEW={};setTimeout(carrega,1500);
 }
+function fb(v){const b=E('fb');if(!b)return;
+  if(v){envFb(1,'','');b.innerHTML='Obrigado! 👍';return;}
+  const M=[['tom','Tom errado'],['info','Informação errada'],['caso','Não serve para esse caso'],['longa','Muito longa']];
+  b.innerHTML='O que não ficou bom? '+M.map(([k,t])=>'<button onclick="fbm(\''+k+'\')">'+t+'</button>').join('')+
+    '<textarea id=fbt placeholder="Como você mandaria? (opcional)"></textarea><button onclick="fbm(\'\')">Enviar</button>';}
+let _fbm='';function fbm(k){if(k){_fbm=k;document.querySelectorAll('#fb button').forEach(x=>x.classList.toggle('on',x.textContent&&x.getAttribute('onclick').indexOf("'"+k+"'")>0));return;}
+  const t=(E('fbt')||{}).value||'';envFb(0,_fbm,t);E('fb').innerHTML='Obrigado! Isso ajuda a calibrar o Jarbas.';_fbm='';}
+function envFb(v,m,t){if(!window._conv)return;api('/feedback?conv_id='+encodeURIComponent(window._conv)+'&voto='+v+'&motivo='+encodeURIComponent(m)+'&texto='+encodeURIComponent(t.slice(0,800)),{method:'POST'}).catch(()=>{});}
 function cp(){if(APPMODE&&window._conv){api('/uso?conv_id='+encodeURIComponent(window._conv)+'&evento=copiou',{method:'POST'}).catch(()=>{});}navigator.clipboard.writeText(window._msg||'').then(()=>{const b=document.querySelector('.cp');if(b){b.textContent='✓ Copiado';setTimeout(()=>b.textContent='📋 Copiar mensagem',1500);}});}
 document.addEventListener('keydown',e=>{if(e.key=='Escape')closeDrawer();});
 carrega();setInterval(carrega,30000);

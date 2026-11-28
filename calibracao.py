@@ -209,6 +209,22 @@ def registrar_uso(conv_id, evento, uid, nome):
         return {"ok": False, "erro": repr(e)[:100]}
 
 
+def registrar_feedback(conv_id, voto, motivo, texto, uid, nome):
+    """👍/👎 opcional da vendedora na sugestao vigente. Aprendizado, nunca cobranca."""
+    try:
+        from google.cloud import firestore as _gfs
+        db = _db(); cid = str(conv_id)
+        sid = (db.collection(COLL_CONV).document(cid).get().to_dict() or {}).get("ultima_sid")
+        item = {"uid": uid, "nome": nome, "v": _vkey(nome), "voto": int(voto), "motivo": (motivo or "")[:20],
+                "texto": (texto or "")[:800], "em": _iso()}
+        db.collection("calib_feedback").add(dict(item, conv=cid, sid=sid))
+        if sid:
+            db.collection(COLL_SUG).document(sid).set({"feedback": _gfs.ArrayUnion([item])}, merge=True)
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "erro": repr(e)[:100]}
+
+
 # ---------------------------------------------------------------- Etapa A: geracao automatica
 def _contador(dia, inc=0):
     ref = _db().collection(COLL_EST).document("contador_" + dia)
@@ -328,6 +344,7 @@ def _detectar(s, agora):
     if not eq:
         if (agora - base).total_seconds() > JANELA_RESP_H * 3600:
             return {"status": "respondida", "classe": "sem_envio", "uso": "sem_envio", "resposta_em": None,
+                    "vendedora_turno": None,
                     "resposta_dia": _sp(base + dt.timedelta(hours=JANELA_RESP_H)).date().isoformat(),
                     "vendedora": s.get("dono_v"), "ref_resultado": _iso(base)}
         return None
@@ -355,7 +372,7 @@ def _detectar(s, agora):
         sim = similaridade(s.get("texto"), texto)
         upd.update({"classe": classe_conteudo(sim), "similaridade": sim})
     uso, _uv = _uso_antes(s, t0)
-    upd["uso"] = uso
+    upd["uso"] = "backfill" if s.get("origem") == "backfill" else uso
     # sugestao vencida: a lead mandou outra mensagem e ganhou sugestao nova antes da resposta
     if any(m.get("de") == "lead" and m["_t"] < t0 for m in ms):
         upd["observacao"] = "lead escreveu de novo antes da resposta"
@@ -372,10 +389,15 @@ def _resultado(s, agora):
     pz, est = estagio_atual(fone)
     r0, r1 = _rank(s.get("estagio_antes")), _rank(est)
     perdido = r1 == -1 and r0 != -1
-    avancou = (r1 > r0) or (r0 == 0 and r1 > 0 and not s.get("estagio_antes") and est)
-    agendou = r1 >= 3 and r0 < 3
+    if s.get("origem") in ("backfill", "drawer_antigo") or not s.get("estagio_antes"):
+        avancou = None                       # sem a etapa do dia: so a situacao de hoje vale
+        agendou = r1 >= 3
+        perdido = r1 == -1
+    else:
+        avancou = r1 > r0
+        agendou = r1 >= 3 and r0 < 3
     return {"status": "fechada", "resultado": {"respondeu": bool(respondeu), "estagio_depois": est,
-            "pipeline_depois": pz, "avancou": bool(avancou), "agendou": bool(agendou), "perdido": bool(perdido),
+            "pipeline_depois": pz, "avancou": avancou if avancou is None else bool(avancou), "agendou": bool(agendou), "perdido": bool(perdido),
             "medido_em": _iso(agora)}}
 
 def ciclo_deteccao():

@@ -1,0 +1,708 @@
+# -*- coding: utf-8 -*-
+"""
+IDM - Calibracao do Jarbas, parte 2 (28/11/2026, aprovado pelo Xandao).
+
+- teste_audio():  baixa alguns audios do banco pela CliniChat (recente e de outubro) e reporta SO status/tamanho/idade.
+- backfill:       recria AS CEGAS a sugestao que o Jarbas teria dado em cada "vez da lead" (le a conversa so ate a
+                  mensagem da lead, sem a etapa atual do CRM). Grava em jarbas_sugestoes com origem='backfill'.
+                  Modo 'sync' (previa rapida) ou 'lote' (Batch API, metade do preco). Teto de custo proprio.
+- resumo(ini,fim): resumo semanal (decisoes primeiro, erros em reais, tendencia, ate 3 propostas, pauta por vendedora).
+                  Numeros por codigo; 1 chamada ao Sonnet para a parte qualitativa. Grava em jarbas_calibracao/{ini}.
+- previa:         1x, ao subir: teste de audio + backfill 7 dias (sync) + resumo -> WhatsApp do Xandao.
+
+O cerebro NUNCA e alterado aqui.
+"""
+import os, re, json, time, threading, datetime as dt
+from collections import Counter, defaultdict
+
+import firebase_writer as _fw
+import calibracao as _c
+
+COLL_SUG = _c.COLL_SUG
+COLL_RES = "jarbas_calibracao"
+MODELO = os.environ.get("JARBAS_MODEL", "claude-sonnet-5-5")
+TETO_PREVIA_USD = float(os.environ.get("CALIB_TETO_PREVIA_USD", "5"))
+TETO_LOTE_USD = float(os.environ.get("CALIB_TETO_BACKFILL_USD", "15"))
+MAX_PREVIA = int(os.environ.get("CALIB_MAX_PREVIA", "320"))
+PRECO = {"in": 2.0, "out": 10.0, "cache_r": 0.10, "cache_w": 2.50}      # US$/milhao (Sonnet 5.5, nov/2026)
+FORA = ("fornecedor_parceiro", "teste_interno", "equipe_interna", "spam", "sem_telefone")
+_AUDIO = ("audio", "ptt", "voice")
+_MARCA = {"audio": "[audio]", "ptt": "[audio]", "voice": "[audio]", "image": "[imagem]", "photo": "[imagem]",
+          "video": "[video]", "document": "[arquivo]", "file": "[arquivo]", "sticker": "[figurinha]"}
+
+ST = {"teste_audio": None, "previa": {"estado": None}, "backfill": {"estado": None}, "resumo": {"ultimo": None, "erro": None}}
+
+
+def _db():
+    return _fw._get_db()
+
+def _utc():
+    return dt.datetime.now(dt.timezone.utc)
+
+def _sem_travessao(s):
+    return re.sub(r"\s*[—–]\s*", ", ", s or "")
+
+
+# ================================================================ teste de audio (sem PII)
+def _url_midia(item):
+    for k in ("content", "fileUrl", "mediaUrl", "url", "file", "media", "attachmentUrl", "link"):
+        v = item.get(k)
+        if isinstance(v, dict):
+            v = v.get("url") or v.get("link")
+        if isinstance(v, str) and v.strip().lower().startswith("http"):
+            return v.strip(), k
+    for k, v in item.items():
+        if isinstance(v, str) and v.lower().startswith("http") and any(x in v.lower() for x in (".ogg", ".mp3", ".opus", ".m4a", "audio", "media", "file")):
+            return v, k
+    return None, None
+
+def _achar_item(cid, mid, max_paginas=12):
+    import coletor as _col
+    for p in range(max_paginas):
+        items, total, err = _col._pagina_msgs(cid, p * 100, p * 100 + 100, "DESC")
+        if err or not items:
+            return None, err or "nao_achou"
+        for it in items:
+            if str(it.get("id")) == str(mid):
+                return it, None
+        if total is not None and (p + 1) * 100 >= total:
+            break
+    return None, "nao_achou"
+
+def baixar_audio(cid, mid, limite_bytes=25 * 1024 * 1024):
+    """(bytes, info) do audio da mensagem, pedindo de novo a CliniChat. O arquivo fica so em memoria."""
+    import urllib.request, urllib.error
+    it, err = _achar_item(cid, mid)
+    if not it:
+        return None, {"erro": err}
+    url, campo = _url_midia(it)
+    info = {"campo": campo, "chaves": sorted(k for k in it.keys())[:30], "tipo": it.get("type"),
+            "tem_transcricao_ce": bool((it.get("audioTextContent") or "").strip())}
+    if not url:
+        return None, dict(info, erro="sem_url")
+    tok = _fw.get_token()
+    for auth in (False, True):
+        hdr = {"User-Agent": "Mozilla/5.0"}
+        if auth and tok:
+            hdr["Authorization"] = "Bearer " + tok
+        try:
+            req = urllib.request.Request(url, headers=hdr)
+            with urllib.request.urlopen(req, timeout=40) as r:
+                data = r.read(limite_bytes + 1)
+                info.update({"status": r.status, "ctype": r.headers.get("Content-Type"), "bytes": len(data), "com_auth": auth})
+                return data, info
+        except urllib.error.HTTPError as e:
+            info.update({"status": e.code, "com_auth": auth})
+        except Exception as e:
+            info.update({"erro": repr(e)[:80], "com_auth": auth})
+    return None, info
+
+def _audios_no_banco(n_recentes=3, n_antigos=3):
+    db = _db()
+    rec, ant = [], []
+    for d in db.collection(os.environ.get("COLETOR_COLL_CONV", "escuta_conversas")).stream():
+        for mes, alvo, n in (("2026-11", rec, n_recentes), ("2026-10", ant, n_antigos)):
+            if len(alvo) >= n:
+                continue
+            try:
+                for m in d.reference.collection("msgs_" + mes).where("tipo", "in", list(_AUDIO)).limit(1).stream():
+                    x = m.to_dict() or {}
+                    alvo.append({"cid": x.get("conv"), "mid": x.get("id"), "data": x.get("data"),
+                                 "tem_transcricao_banco": bool((x.get("transcricao") or "").strip())})
+            except Exception:
+                pass
+        if len(rec) >= n_recentes and len(ant) >= n_antigos:
+            break
+    return rec + ant
+
+def teste_audio():
+    out = []
+    for a in _audios_no_banco():
+        data, info = baixar_audio(a["cid"], a["mid"])
+        idade = None
+        t = _c._parse(a.get("data"))
+        if t:
+            idade = round((_utc() - t).total_seconds() / 86400.0, 1)
+        out.append({"idade_dias": idade, "baixou": bool(data), "tem_transcricao_banco": a["tem_transcricao_banco"],
+                    **{k: info.get(k) for k in ("status", "ctype", "bytes", "campo", "com_auth", "erro", "tipo", "tem_transcricao_ce")},
+                    "chaves_msg": info.get("chaves")})
+    ST["teste_audio"] = {"em": _c._iso(), "resultados": out,
+                         "ok_recente": any(x["baixou"] for x in out if (x["idade_dias"] or 0) < 25),
+                         "ok_antigo": any(x["baixou"] for x in out if (x["idade_dias"] or 0) >= 25)}
+    try:
+        _db().collection(_c.COLL_EST).document("teste_audio").set(ST["teste_audio"])
+    except Exception:
+        pass
+    return ST["teste_audio"]
+
+
+# ================================================================ backfill
+def _leads():
+    out = {}
+    for d in _db().collection("escuta_leads").stream():
+        l = d.to_dict() or {}
+        f = l.get("fone") or d.id
+        if not f or l.get("tipo_contato") in FORA or l.get("identidade") == "cliente" or l.get("interno"):
+            continue
+        out[f] = l
+    return out
+
+def _linha(m):
+    t = (m.get("texto") or "").strip()
+    if not t and (m.get("transcricao") or "").strip():
+        t = "[audio transcrito] " + m["transcricao"].strip()
+    if not t and m.get("midia"):
+        t = _MARCA.get((m.get("tipo") or "").lower(), "[midia]")
+    if not t:
+        return None
+    return "%s: %s" % ("Cliente" if m.get("de") == "lead" else "Atendente", t[:1500])
+
+def turnos(fone, ini, fim):
+    """Vezes da lead (bloco de mensagens da lead seguido de equipe ou fim) com fim em [ini, fim)."""
+    ms = [m for m in _c._msgs_fone(fone, ini - dt.timedelta(days=60)) if m.get("de") in ("lead", "equipe")]
+    out = []
+    for i, m in enumerate(ms):
+        if m.get("de") != "lead":
+            continue
+        nxt = ms[i + 1] if i + 1 < len(ms) else None
+        if nxt is not None and nxt.get("de") == "lead" and str(nxt.get("conv")) == str(m.get("conv")):
+            continue
+        if not (ini <= m["_t"] < fim):
+            continue
+        linhas = [x for x in (_linha(y) for y in ms[:i + 1] if str(y.get("conv")) == str(m.get("conv"))) if x]
+        if linhas:
+            out.append({"cid": str(m.get("conv")), "t": m["_t"], "linhas": linhas[-60:]})
+    return out
+
+_SCHEMA = {"type": "object", "properties": {
+    "temperatura": {"type": "string", "enum": ["quente", "morno", "frio", "cross_sell", "operacional"]},
+    "diagnostico": {"type": "string"}, "conducao": {"type": "string"}, "mensagem": {"type": "string"}},
+    "required": ["temperatura", "diagnostico", "conducao", "mensagem"]}
+
+def _params(tr, nome):
+    import jarbas as _jb
+    user = ("Contexto do lead:\n" + ("Nome: %s" % nome if nome else "(sem metadados)") +
+            "\n\nConversa real (ordem cronologica):\n" + "\n".join(tr["linhas"]))
+    return dict(model=MODELO, max_tokens=1400,
+                system=[{"type": "text", "text": _jb._system_analise(), "cache_control": {"type": "ephemeral"}}],
+                tools=[{"name": "analise", "description": "Registra o resultado no formato exigido. Use SEMPRE esta ferramenta.",
+                        "input_schema": _SCHEMA}],
+                tool_choice={"type": "tool", "name": "analise"},
+                messages=[{"role": "user", "content": user}])
+
+def _custo(u):
+    if u is None:
+        return 0.0
+    g = lambda k: float(getattr(u, k, 0) or 0)
+    return (g("input_tokens") * PRECO["in"] + g("output_tokens") * PRECO["out"] +
+            g("cache_read_input_tokens") * PRECO["cache_r"] + g("cache_creation_input_tokens") * PRECO["cache_w"]) / 1e6
+
+def _extrair(msg):
+    for b in msg.content:
+        if getattr(b, "type", None) == "tool_use" and isinstance(getattr(b, "input", None), dict):
+            return {k: str(b.input.get(k, "")).strip() for k in ("temperatura", "diagnostico", "conducao", "mensagem")}
+    return None
+
+def _sid_bf(cid, t):
+    return "bf_%s_%s" % (cid, t.strftime("%Y%m%d%H%M%S"))
+
+def _gravar_bf(fone, lead, tr, an, custo):
+    db = _db()
+    sid = _sid_bf(tr["cid"], tr["t"])
+    db.collection(COLL_SUG).document(sid).set({
+        "sid": sid, "conv": tr["cid"], "fone": fone, "nome": lead.get("nome"), "origem": "backfill",
+        "last_date": _c._iso(tr["t"]), "sugerido_em": _c._iso(tr["t"]),
+        "sugerido_dia": _c._sp(tr["t"]).date().isoformat(),
+        "texto": an.get("mensagem"), "diagnostico": an.get("diagnostico"), "conducao": an.get("conducao"),
+        "temperatura": an.get("temperatura"), "pipeline_antes": None, "estagio_antes": None,
+        "modelo": MODELO, "cerebro": _c.CEREBRO_VERSAO, "aberturas": [], "copias": [], "status": "aguardando",
+        "custo_usd": round(custo, 5), "gerado_em": _c._iso()})
+
+def _existentes(prefixo="bf_"):
+    try:
+        return {d.id for d in _db().collection(COLL_SUG).where("origem", "==", "backfill").select([]).stream()}
+    except Exception:
+        return set()
+
+def _candidatos(ini, fim, maximo=None):
+    leads = _leads()
+    feitos = _existentes()
+    cand = []
+    for f, l in leads.items():
+        try:
+            for tr in turnos(f, ini, fim):
+                if _sid_bf(tr["cid"], tr["t"]) not in feitos:
+                    cand.append((f, l, tr))
+        except Exception as e:
+            print("[calib-bf] turnos erro:", repr(e)[:100], flush=True)
+    cand.sort(key=lambda x: x[2]["t"], reverse=True)
+    return cand[:maximo] if maximo else cand
+
+def backfill_sync(ini, fim, teto_usd, maximo):
+    import anthropic
+    cli = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=2, timeout=60)
+    cand = _candidatos(ini, fim, maximo)
+    B = ST["backfill"]; B.update({"estado": "sync", "candidatos": len(cand), "feitos": 0, "custo_usd": 0.0, "erros": 0})
+    for f, l, tr in cand:
+        if B["custo_usd"] >= teto_usd:
+            B["estado"] = "teto"; break
+        try:
+            msg = cli.messages.create(**_params(tr, l.get("nome")))
+            an = _extrair(msg); cu = _custo(getattr(msg, "usage", None))
+            B["custo_usd"] = round(B["custo_usd"] + cu, 4)
+            if an and an.get("mensagem"):
+                _gravar_bf(f, l, tr, an, cu); B["feitos"] += 1
+        except Exception as e:
+            B["erros"] += 1; B["ultimo_erro"] = repr(e)[:140]
+        time.sleep(0.3)
+    if B["estado"] == "sync":
+        B["estado"] = "ok"
+    return dict(B)
+
+def backfill_lote_enviar(ini, fim, teto_usd=TETO_LOTE_USD, custo_medio=0.011):
+    """Envia o resto do periodo pela Batch API (metade do preco). Corta pelo teto estimado."""
+    import anthropic
+    cli = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=2, timeout=120)
+    cand = _candidatos(ini, fim)
+    cabe = int(teto_usd / max(custo_medio * 0.5, 0.0005))
+    cortados = max(0, len(cand) - cabe)
+    cand = cand[:cabe]
+    reqs, mapa = [], {}
+    for f, l, tr in cand:
+        cid_ = ("r%d" % len(reqs))
+        reqs.append({"custom_id": cid_, "params": _params(tr, l.get("nome"))})
+        mapa[cid_] = {"fone": f, "cid": tr["cid"], "t": _c._iso(tr["t"]), "nome": l.get("nome")}
+    if not reqs:
+        ST["backfill"].update({"estado": "nada_a_fazer"}); return {"ok": True, "n": 0}
+    b = cli.messages.batches.create(requests=reqs)
+    _db().collection(_c.COLL_EST).document("backfill_lote").set(
+        {"batch_id": b.id, "enviado_em": _c._iso(), "n": len(reqs), "cortados_pelo_teto": cortados,
+         "mapa": json.dumps(mapa), "estado": "enviado"})
+    ST["backfill"].update({"estado": "lote_enviado", "lote_n": len(reqs), "cortados": cortados})
+    return {"ok": True, "batch_id": b.id, "n": len(reqs), "cortados": cortados}
+
+def backfill_lote_coletar():
+    import anthropic
+    ref = _db().collection(_c.COLL_EST).document("backfill_lote")
+    d = ref.get().to_dict() or {}
+    if d.get("estado") != "enviado":
+        return {"skip": d.get("estado")}
+    cli = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=2, timeout=120)
+    b = cli.messages.batches.retrieve(d["batch_id"])
+    if b.processing_status != "ended":
+        ST["backfill"].update({"estado": "lote_processando"}); return {"processando": True}
+    mapa = json.loads(d.get("mapa") or "{}")
+    leads = _leads()
+    n = 0; custo = 0.0
+    for r in cli.messages.batches.results(d["batch_id"]):
+        if getattr(r.result, "type", None) != "succeeded":
+            continue
+        meta = mapa.get(r.custom_id)
+        if not meta:
+            continue
+        an = _extrair(r.result.message); cu = _custo(getattr(r.result.message, "usage", None)) * 0.5
+        custo += cu
+        if an and an.get("mensagem"):
+            tr = {"cid": meta["cid"], "t": _c._parse(meta["t"])}
+            _gravar_bf(meta["fone"], leads.get(meta["fone"]) or {"nome": meta.get("nome")}, tr, an, cu); n += 1
+    ref.set({"estado": "coletado", "gravados": n, "custo_usd": round(custo, 3), "coletado_em": _c._iso()}, merge=True)
+    ST["backfill"].update({"estado": "lote_coletado", "lote_gravados": n, "lote_custo": round(custo, 3)})
+    detectar_backfill()
+    return {"ok": True, "gravados": n, "custo_usd": round(custo, 3)}
+
+def detectar_backfill(limite=3000):
+    """Roda deteccao + resultado nas sugestoes do backfill agora (sem esperar o ciclo de 30 min)."""
+    agora = _utc(); n = 0
+    for d in _db().collection(COLL_SUG).where("origem", "==", "backfill").limit(limite).stream():
+        s = d.to_dict() or {}
+        try:
+            upd = {}
+            if s.get("status") == "aguardando":
+                upd = _c._detectar(s, agora) or {}
+                s.update(upd)
+            if s.get("status") == "respondida":
+                r = _c._resultado(s, agora)
+                if r:
+                    upd.update(r)
+            if upd:
+                d.reference.set(upd, merge=True); n += 1
+        except Exception as e:
+            print("[calib-bf] detectar erro:", repr(e)[:100], flush=True)
+    return n
+
+
+# ================================================================ resumo semanal
+ERRO_TXT = {"p_preco": "Preço fechado antes da Avaliação", "p_avaliacao": "Sem convite para Avaliação com 2 horários",
+            "p_outra_coisa": "Ofereceu outra coisa no lugar da Avaliação", "p_cidade": "Não perguntou cidade ou bairro",
+            "p_origem": "Não perguntou a origem", "p_cirurgia": "Pós-op sem pergunta sobre a cirurgia",
+            "p_truncada": "Mensagem com erro ou truncada", "p_tom": "Tom frio ou robótico", "p_info": "Informação incorreta"}
+
+def _erros_lead(l):
+    import relatorio_vendas as _rv
+    ks = set()
+    ia = l.get("ia") or {}
+    for f in ia.get("abordagem_falhas") or []:
+        k = _rv.FALHA_IA.get(f)
+        if k:
+            ks.add(k)
+    cr = l.get("nota_criterios") or ia.get("criterios") or {}
+    for crit, k in (("convidou_avaliacao_2_horarios", "p_avaliacao"), ("preco_em_faixa_e_avaliacao_define", "p_preco"),
+                    ("perguntou_cidade_bairro", "p_cidade")):
+        if cr.get(crit) == "nao":
+            ks.add(k)
+    return ks
+
+def _situacao_hoje(fone):
+    pz, est = _c.estagio_atual(fone)
+    r = _c._rank(est)
+    if r == -1:
+        return "perdido", est
+    if r >= 6:
+        return "ganho", est
+    if r >= 3:
+        return "agendou", est
+    return ("andamento" if est else "sem_oportunidade"), est
+
+def _valor_orc_aberto(db, fone):
+    tot = 0
+    try:
+        for d in db.collection("escuta_vendas").where("fone", "==", fone).limit(20).stream():
+            v = d.to_dict() or {}
+            if v.get("status") in ("open", "due", "lost") and "AGUARDANDO QUALIFICA" not in str(v.get("descricao") or "").upper():
+                tot += int(v.get("valor_centavos") or 0)
+    except Exception:
+        pass
+    return tot
+
+def _r(c):
+    return "R$ {:,.0f}".format(c / 100.0).replace(",", ".")
+
+def _pct(a, b):
+    return round(100.0 * a / b) if b else 0
+
+def _seta(atual, ant):
+    if ant is None:
+        return ""
+    if atual > ant:
+        return " (↑ de %s)" % ant
+    if atual < ant:
+        return " (↓ de %s)" % ant
+    return " (=)"
+
+def numeros(ini_d, fim_d):
+    db = _db()
+    sug = [d.to_dict() or {} for d in db.collection(COLL_SUG).where("sugerido_dia", ">=", ini_d.isoformat())
+           .where("sugerido_dia", "<=", fim_d.isoformat()).stream()]
+    N = {"total": len(sug), "ao_vivo": sum(1 for s in sug if s.get("origem") != "backfill"),
+         "backfill": sum(1 for s in sug if s.get("origem") == "backfill"), "classe": Counter(), "classe_vivo": Counter(), "por_v": {}}
+    _GRP = {"igual": "parecida com a do Jarbas", "ajustou": "parecida com a do Jarbas", "diferente": "diferente da do Jarbas",
+            "audio": "por áudio", "sem_envio": "sem resposta"}
+    grupos = defaultdict(lambda: {"n": 0, "respondeu": 0, "medidos": 0})
+    for s in sug:
+        cl = s.get("classe") or ("aguardando" if s.get("status") == "aguardando" else "?")
+        N["classe"][cl] += 1
+        if s.get("origem") not in ("backfill",):
+            N["classe_vivo"][cl] += 1
+        v = s.get("vendedora")
+        if v in _c.VENDEDORAS:
+            P = N["por_v"].setdefault(v, {"respostas": 0, "copiou": 0, "abriu": 0, "nao_abriu": 0, "ao_vivo": 0})
+            if s.get("uso") not in ("sem_envio", "antes_da_sugestao"):
+                P["respostas"] += 1
+            if s.get("origem") != "backfill" and s.get("uso") in ("copiou", "abriu", "nao_abriu"):
+                P[s["uso"]] += 1; P["ao_vivo"] += 1
+        res = s.get("resultado") or {}
+        if res and cl in _GRP:
+            g = grupos[_GRP[cl]]; g["n"] += 1; g["medidos"] += 1
+            if res.get("respondeu"):
+                g["respondeu"] += 1
+    N["grupos"] = {k: dict(v, pct_respondeu=_pct(v["respondeu"], v["medidos"])) for k, v in grupos.items()}
+    # erros x resultado (leads que conversaram na semana)
+    leads = _leads()
+    fones = {s.get("fone") for s in sug if s.get("fone")}
+    E = defaultdict(lambda: {"leads": 0, "perdidos": 0, "ganhos": 0, "valor": 0, "por_v": Counter(), "nomes": []})
+    sit_cache = {}
+    for f in fones:
+        l = leads.get(f)
+        if not l:
+            continue
+        sit, _est = sit_cache.setdefault(f, _situacao_hoje(f))
+        dono = next((s.get("vendedora") for s in sug if s.get("fone") == f and s.get("vendedora") in _c.VENDEDORAS), None)
+        for k in _erros_lead(l):
+            e = E[k]; e["leads"] += 1
+            if dono:
+                e["por_v"][dono] += 1
+            if sit == "perdido" or (sit in ("andamento", "sem_oportunidade") and float(l.get("horas_desde_ultima") or 0) > 72):
+                e["perdidos"] += 1
+                e["valor"] += _valor_orc_aberto(db, f)
+                if len(e["nomes"]) < 3:
+                    e["nomes"].append(l.get("nome") or f)
+            elif sit == "ganho":
+                e["ganhos"] += 1
+    N["erros"] = sorted(({"k": k, "txt": ERRO_TXT.get(k, k), **{kk: (dict(vv) if isinstance(vv, Counter) else vv) for kk, vv in v.items()}}
+                         for k, v in E.items()), key=lambda x: (-x["perdidos"], -x["valor"]))
+    N["situacao"] = Counter(v[0] for v in sit_cache.values())
+    # audios sem transcricao na semana
+    sem_tr = tot_au = 0
+    ini_t = dt.datetime.combine(ini_d, dt.time(3, 0), tzinfo=dt.timezone.utc)
+    for f in fones:
+        for m in _c._msgs_fone(f, ini_t):
+            if (m.get("tipo") or "").lower() in _AUDIO:
+                tot_au += 1
+                if not (m.get("transcricao") or "").strip():
+                    sem_tr += 1
+    N["audios"] = {"total": tot_au, "sem_transcricao": sem_tr}
+    N["custo_semana_usd"] = round(sum(float(s.get("custo_usd") or 0) for s in sug), 2)
+    N["sugs"] = sug
+    return N
+
+def _casos(sug, n=8):
+    def caso(s):
+        return {"vendedora": s.get("vendedora"), "lead": s.get("nome"), "sugestao_jarbas": (s.get("texto") or "")[:700],
+                "resposta_vendedora": (s.get("resposta_texto") or "")[:700], "classe": s.get("classe"),
+                "lead_respondeu_72h": (s.get("resultado") or {}).get("respondeu"),
+                "situacao_hoje": (s.get("resultado") or {}).get("estagio_depois"), "diagnostico_jarbas": (s.get("diagnostico") or "")[:300]}
+    med = [s for s in sug if s.get("resultado") and s.get("resposta_texto")]
+    bons = [s for s in med if s["resultado"].get("respondeu") and _c._rank(s["resultado"].get("estagio_depois")) >= 3]
+    ruins = [s for s in med if not s["resultado"].get("respondeu") or s["resultado"].get("perdido")]
+    vend = [s for s in med if s.get("classe") == "diferente" and s["resultado"].get("respondeu")]
+    jarb = [s for s in med if s.get("uso") == "copiou" and not s["resultado"].get("respondeu")]
+    return {"avancaram": [caso(s) for s in bons[:n]], "morreram": [caso(s) for s in ruins[:n]],
+            "vendedora_diferente_e_lead_respondeu": [caso(s) for s in vend[:n]], "copiou_jarbas_e_lead_sumiu": [caso(s) for s in jarb[:4]]}
+
+_SCH_Q = {"type": "object", "properties": {
+    "decisoes": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+    "funcionou": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+    "nao_funcionou": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+    "vendedora_melhor": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+    "falhas_jarbas": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+    "propostas": {"type": "array", "maxItems": 3, "items": {"type": "object", "properties": {
+        "titulo": {"type": "string"}, "o_que_muda": {"type": "string"}, "antes": {"type": "string"},
+        "depois": {"type": "string"}, "evidencia_n": {"type": "integer"}, "texto_para_cerebro": {"type": "string"}},
+        "required": ["titulo", "o_que_muda", "antes", "depois", "evidencia_n", "texto_para_cerebro"]}},
+    "pauta": {"type": "object", "properties": {"julia": {"type": "string"}, "isadora": {"type": "string"}}}},
+    "required": ["decisoes", "funcionou", "nao_funcionou", "propostas", "pauta"]}
+
+_SYS_Q = ("Voce e o analista comercial do Instituto Dayane Mafra (clinica de pos-operatorio e estetica em Barueri). "
+          "Recebe numeros da semana e casos reais de conversas de WhatsApp (lead x vendedora x sugestao do Jarbas, o copiloto de IA). "
+          "Leia a conversa inteira de cada caso para entender POR QUE a lead avancou ou morreu. Regras do processo comercial: "
+          "o proximo passo e sempre a Avaliacao (presencial ou online) com 2 horarios oferecidos; preco = faixa/media e "
+          "'a Avaliacao define o valor final', nunca preco fechado antes da Avaliacao; acolher antes de explicar. "
+          "Entregue: ate 3 DECISOES para o dono nesta semana (acao concreta, quem, o que); o que funcionou e o que nao funcionou "
+          "(padroes, com o nome da lead como exemplo); casos em que a vendedora foi melhor que o Jarbas; falhas do Jarbas; "
+          "ate 3 PROPOSTAS de ajuste no cerebro do Jarbas, cada uma com antes/depois e um texto curto pronto para entrar no cerebro; "
+          "e a pauta do alinhamento com 1 caso real por vendedora. Seja especifico, curto e direto, em portugues do Brasil. "
+          "NUNCA use travessao. Nao invente numeros: use so os que recebeu. Se a amostra for pequena, diga que e sinal fraco.")
+
+def resumo(ini_d=None, fim_d=None, enviar=False, previa=False):
+    hoje = _c._sp_now().date()
+    if ini_d is None:
+        fim_d = hoje - dt.timedelta(days=hoje.weekday() + 1)        # domingo passado
+        ini_d = fim_d - dt.timedelta(days=6)
+    try:
+        N = numeros(ini_d, fim_d)
+        ant_doc = _db().collection(COLL_RES).document((ini_d - dt.timedelta(days=7)).isoformat()).get().to_dict() or {}
+        ant = ant_doc.get("numeros") or {}
+        Q = {}
+        try:
+            import anthropic
+            cli = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=1, timeout=120)
+            payload = {"periodo": [ini_d.isoformat(), fim_d.isoformat()], "total_sugestoes": N["total"],
+                       "classes": dict(N["classe"]), "grupos": N["grupos"], "erros_x_resultado": N["erros"][:8],
+                       "situacao_hoje_dos_leads": dict(N["situacao"]), "casos": _casos(N["sugs"])}
+            msg = cli.messages.create(model=MODELO, max_tokens=3000, system=_SYS_Q,
+                                      tools=[{"name": "resumo", "description": "Registra o resumo.", "input_schema": _SCH_Q}],
+                                      tool_choice={"type": "tool", "name": "resumo"},
+                                      messages=[{"role": "user", "content": json.dumps(payload, ensure_ascii=False, default=str)[:150000]}])
+            for b in msg.content:
+                if getattr(b, "type", None) == "tool_use":
+                    Q = dict(b.input)
+            N["custo_semana_usd"] = round(N["custo_semana_usd"] + _custo(getattr(msg, "usage", None)), 2)
+        except Exception as e:
+            Q = {"erro": repr(e)[:140]}
+        # forca da proposta: confirmado so com >= 15 casos e a mesma direcao na semana anterior
+        props = []
+        for p in (Q.get("propostas") or [])[:3]:
+            p = dict(p)
+            mesma = any(_c._norm_txt(p.get("titulo"))[:25] == _c._norm_txt(x.get("titulo"))[:25] for x in (ant_doc.get("propostas") or []))
+            p["forca"] = "confirmado" if (int(p.get("evidencia_n") or 0) >= 15 and mesma) else "sinal fraco"
+            p["status"] = "pendente"
+            props.append(p)
+        texto = formatar(ini_d, fim_d, N, Q, props, ant, previa)
+        doc = {"semana": ini_d.isoformat(), "fim": fim_d.isoformat(), "gerado_em": _c._iso(), "previa": previa,
+               "numeros": {k: (dict(v) if isinstance(v, Counter) else v) for k, v in N.items() if k != "sugs"},
+               "qualitativo": {k: v for k, v in Q.items() if k != "propostas"}, "propostas": props, "texto": texto}
+        _db().collection(COLL_RES).document(ini_d.isoformat()).set(json.loads(json.dumps(doc, default=str)))
+        ST["resumo"].update({"ultimo": _c._iso(), "erro": Q.get("erro"), "semana": ini_d.isoformat(), "n": N["total"]})
+        if enviar:
+            import diario as _d
+            oks = [_d.enviar(t) for t in partes(texto)]
+            ST["resumo"]["envio"] = {"ok": all(o.get("ok") for o in oks), "partes": len(oks),
+                                     "erro": next((o.get("erro") for o in oks if not o.get("ok")), None)}
+        return {"ok": True, "semana": ini_d.isoformat(), "n": N["total"]}
+    except Exception as e:
+        ST["resumo"]["erro"] = repr(e)[:160]
+        print("[calib-resumo] erro:", repr(e)[:160], flush=True)
+        return {"ok": False, "erro": repr(e)[:160]}
+
+def partes(texto, lim=3500):
+    out, cur = [], ""
+    for bloco in texto.split("\n\n"):
+        add = ("\n\n" if cur else "") + bloco
+        if cur and len(cur) + len(add) > lim:
+            out.append(cur); cur = bloco
+        else:
+            cur += add
+    if cur:
+        out.append(cur)
+    return out
+
+def formatar(ini_d, fim_d, N, Q, props, ant, previa):
+    L = ["*IDM · Calibração do Jarbas · %s a %s*%s" % (ini_d.strftime("%d/%m"), fim_d.strftime("%d/%m"), " (PRÉVIA)" if previa else "")]
+    if previa:
+        L.append("_Prévia com sugestões recriadas pelo Jarbas para esta semana. O uso do termômetro só é medido desde 28/11._")
+    if Q.get("decisoes"):
+        L += ["", "🎯 *DECISÕES DA SEMANA*"] + ["%d. %s" % (i + 1, d) for i, d in enumerate(Q["decisoes"][:3])]
+    L += ["", "📊 *NÚMEROS*"]
+    a_tot = ant.get("total")
+    L.append("• Vezes da lead analisadas: %d%s" % (N["total"], _seta(N["total"], a_tot)))
+    cl = N["classe"]; cv = N.get("classe_vivo") or {}
+    resp = sum(cl.get(k, 0) for k in ("igual", "ajustou", "diferente", "audio"))
+    if sum(cv.get(k, 0) for k in ("igual", "ajustou", "diferente", "audio")):
+        L.append("• Resposta x sugestão que ela viu: igual %d · ajustou %d · diferente %d · áudio %d" % (
+            cv.get("igual", 0), cv.get("ajustou", 0), cv.get("diferente", 0), cv.get("audio", 0)))
+    L.append("• Respondidas pela equipe: %d · sem resposta em 24h: %d" % (resp, cl.get("sem_envio", 0)))
+    for v, P in sorted(N["por_v"].items()):
+        u = ""
+        if P["ao_vivo"]:
+            u = " · abriu o termômetro %d%% · copiou %d%%" % (_pct(P["abriu"] + P["copiou"], P["ao_vivo"]), _pct(P["copiou"], P["ao_vivo"]))
+        L.append("• %s: %d respostas%s" % (_c.NOME_V.get(v, v), P["respostas"], u))
+    g = N["grupos"]
+    if g:
+        L.append("• Lead respondeu em 72h quando a mensagem da vendedora foi: " + " · ".join(
+            "%s %d%% (%d)" % (k, x["pct_respondeu"], x["medidos"]) for k, x in g.items() if x["medidos"]))
+    s = N["situacao"]
+    if s:
+        L.append("• Leads da semana hoje: agendaram %d · ganhas %d · em andamento %d · perdidas %d" % (
+            s.get("agendou", 0), s.get("ganho", 0), s.get("andamento", 0) + s.get("sem_oportunidade", 0), s.get("perdido", 0)))
+    er = [e for e in N["erros"] if e["perdidos"]][:3]
+    if er:
+        L += ["", "💸 *ERROS QUE MAIS CUSTARAM LEADS*"]
+        for e in er:
+            pv = " · ".join("%s %d" % (_c.NOME_V.get(k, k), n) for k, n in (e.get("por_v") or {}).items())
+            L.append("• %s: %d de %d leads esfriaram ou foram perdidas%s%s" % (
+                e["txt"], e["perdidos"], e["leads"], (", %s em orçamentos abertos" % _r(e["valor"])) if e["valor"] else "",
+                (" (%s)" % pv) if pv else ""))
+    for tit, k in (("✅ *O QUE FUNCIONOU*", "funcionou"), ("❌ *O QUE NÃO FUNCIONOU*", "nao_funcionou"),
+                   ("👩 *VENDEDORA MELHOR QUE O JARBAS*", "vendedora_melhor"), ("🤖 *FALHAS DO JARBAS*", "falhas_jarbas")):
+        if Q.get(k):
+            L += ["", tit] + ["• " + x for x in Q[k][:4]]
+    if props:
+        L += ["", "🧠 *PROPOSTAS PARA O CÉREBRO* (%s)" % ("só para leitura nesta prévia" if previa else "aprovar na aba Calibração")]
+        for i, p in enumerate(props):
+            L.append("%d. *%s* (%s, %d casos)" % (i + 1, p.get("titulo"), p["forca"], int(p.get("evidencia_n") or 0)))
+            L.append("   Muda: %s" % p.get("o_que_muda"))
+    pa = Q.get("pauta") or {}
+    if pa:
+        L += ["", "🗓️ *PAUTA DO ALINHAMENTO*"] + ["• %s: %s" % (_c.NOME_V.get(k, k), v) for k, v in pa.items() if v]
+    au = N.get("audios") or {}
+    L += ["", "🎙️ Áudios na semana: %d (sem transcrição: %d)" % (au.get("total", 0), au.get("sem_transcricao", 0)),
+          "💰 Custo de IA da semana: US$ %.2f" % N.get("custo_semana_usd", 0)]
+    if Q.get("erro"):
+        L.append("⚠️ Parte escrita falhou: %s" % Q["erro"][:80])
+    return _sem_travessao("\n".join(L))[:9000]
+
+
+# ================================================================ previa (1x) e agenda
+def _previa_job():
+    ref = _db().collection(_c.COLL_EST).document("previa_28nov")
+    try:
+        if (ref.get().to_dict() or {}).get("estado") == "enviada":
+            ST["previa"]["estado"] = "ja_feita"; return
+        ref.set({"estado": "rodando", "inicio": _c._iso()})
+        ST["previa"]["estado"] = "teste_audio"
+        try:
+            teste_audio()
+        except Exception as e:
+            ST["teste_audio"] = {"erro": repr(e)[:140]}
+        fim = _utc(); ini = fim - dt.timedelta(days=7)
+        ST["previa"]["estado"] = "backfill_7d"
+        backfill_sync(ini, fim, TETO_PREVIA_USD, MAX_PREVIA)
+        ST["previa"]["estado"] = "deteccao"
+        detectar_backfill()
+        ST["previa"]["estado"] = "resumo"
+        hoje = _c._sp_now().date()
+        r = resumo(hoje - dt.timedelta(days=7), hoje, enviar=True, previa=True)
+        ref.set({"estado": "enviada" if r.get("ok") else "falhou", "fim": _c._iso(), "r": r,
+                 "envio": ST["resumo"].get("envio")}, merge=True)
+        ST["previa"]["estado"] = "enviada" if r.get("ok") else "falhou"
+    except Exception as e:
+        ST["previa"].update({"estado": "erro", "erro": repr(e)[:160]})
+        try:
+            ref.set({"estado": "erro", "erro": repr(e)[:160]}, merge=True)
+        except Exception:
+            pass
+
+def importar_reais():
+    """As ultimas analises do drawer que sobraram em jarbas_analises viram 'sugestao real' (uma por conversa)."""
+    import jarbas as _jb, fonte as _fonte
+    db = _db(); n = 0
+    for d in db.collection(_jb._CACHE_COLL).stream():
+        x = d.to_dict() or {}
+        an = x.get("analise") or {}
+        if not an.get("mensagem") or not x.get("last_date"):
+            continue
+        sid = "real_%s_%s" % (d.id, re.sub(r"[^0-9]", "", str(x["last_date"]))[:14])
+        ref = db.collection(COLL_SUG).document(sid)
+        if ref.get().exists:
+            continue
+        try:
+            fone = _fonte._fone_do_cid(d.id)
+        except Exception:
+            fone = None
+        t = _c._parse(x["last_date"])
+        if not fone or not t:
+            continue
+        ger = dt.datetime.fromtimestamp(int(x.get("gerado_em") or 0), dt.timezone.utc) if x.get("gerado_em") else t
+        ref.set({"sid": sid, "conv": d.id, "fone": fone, "origem": "drawer_antigo", "last_date": _c._iso(t),
+                 "sugerido_em": _c._iso(ger), "sugerido_dia": _c._sp(t).date().isoformat(),
+                 "texto": an.get("mensagem"), "diagnostico": an.get("diagnostico"), "conducao": an.get("conducao"),
+                 "temperatura": an.get("temperatura"), "modelo": x.get("modelo"), "cerebro": "v1",
+                 "aberturas": [{"em": _c._iso(ger), "v": None, "nome": None}], "copias": [], "status": "aguardando"})
+        n += 1
+    ST["backfill"]["reais_importadas"] = n
+    return n
+
+def _lote_job():
+    """Depois da previa: manda o resto do periodo (02/10 ate 7 dias atras) pela Batch API."""
+    ref = _db().collection(_c.COLL_EST).document("backfill_lote")
+    if (ref.get().to_dict() or {}).get("estado") in ("enviado", "coletado"):
+        return
+    fim = _utc() - dt.timedelta(days=7)
+    ini = dt.datetime(2026, 10, 2, tzinfo=dt.timezone.utc)
+    try:
+        importar_reais()
+    except Exception as e:
+        ST["backfill"]["reais_erro"] = repr(e)[:120]
+    try:
+        backfill_lote_enviar(ini, fim)
+    except Exception as e:
+        ST["backfill"].update({"estado": "lote_erro", "erro": repr(e)[:160]})
+
+def _semanal():
+    resumo(enviar=True)
+
+def iniciar(sched):
+    if sched is None or os.environ.get("CALIB_SEMANA_ON", "1") == "0":
+        return
+    sched.add_job(_semanal, "cron", day_of_week="mon", hour=7, minute=0, max_instances=1)
+    sched.add_job(backfill_lote_coletar, "interval", minutes=20, max_instances=1, coalesce=True)
+    if os.environ.get("CALIB_PREVIA_ON", "1") != "0":
+        def _seq():
+            time.sleep(150)
+            _previa_job()
+            _lote_job()
+        threading.Thread(target=_seq, daemon=True).start()
+    print("[calib-semana] ligado: resumo seg 07h00 + coleta do lote a cada 20 min + previa 1x", flush=True)
+
+def status():
+    return {k: v for k, v in ST.items()}

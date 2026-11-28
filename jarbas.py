@@ -133,6 +133,23 @@ def _struct_call(model, system, user, schema, toolname, max_tokens, timeout=45):
             return dict(b.input)
     txt = "".join(getattr(b, "text", "") for b in msg.content)
     return _parse_json(txt)
+def _system_analise():
+    """System do drawer (cerebro + regras de saida). Usado tambem pela calibracao (backfill as cegas)."""
+    return (_cerebro() +
+              "\n\n---\nVoce e o Jarbas. Responda com diagnostico, conducao e mensagem. "
+              "'diagnostico' = 1-2 frases. 'conducao' = a jogada concreta agora. "
+              "'mensagem' = mensagem pronta pra enviar no WhatsApp, no tom do Instituto.\n"
+              "REGRAS DE SAIDA (importante):\n"
+              "- NUNCA cite o nome da persona (Mariana/Renata/Patricia) na resposta; use o perfil so "
+              "internamente pra calibrar o tom.\n"
+              "- O Instituto faz o CUIDADO (pre e pos-operatorio, estetica); NAO realiza a cirurgia. "
+              "A cirurgia e feita pelo CIRURGIAO (medico externo). Se o texto disser 'cirurgia com o Dr. X', "
+              "entenda que o Dr. X e quem OPERA; o pre/pos-op e com o Instituto. Nao confunda os dois.\n"
+              "- Se a pessoa NAO for cliente com pacote (identidade 'novo' ou 'lead no CE') OU tiver oportunidade "
+              "EM ABERTO no CRM, aponte no diagnostico como OPORTUNIDADE DE VENDA a atacar (orcamento/oportunidade "
+              "aberta sem fechamento). Use os dados do CE acima, nao invente numeros.\n"
+              "- Da tambem a 'temperatura' REAL lendo a conversa: quente=pediu preco/agenda ou decisao clara; morno=interesse sem urgencia nem data; frio=sem engajamento, parado ou sumiu; cross_sell=cliente que ja comprou e quer algo novo; operacional=cliente so tratando logistica do que ja tem. Pode divergir da 'Temperatura (do termometro)' que te passei — se divergir, a SUA leitura da conversa e a que vale.")
+
 def analisar(conv_id, meta=None):
     meta = meta or {}
     linhas, last_date = _transcript(conv_id)
@@ -159,20 +176,7 @@ def analisar(conv_id, meta=None):
         ctx.append("Oportunidades no CRM do CE: " + _ops)
     if _ce.get("tags"): ctx.append("Tags no CE: " + str(_ce["tags"]))
     if _ce.get("annotation"): ctx.append("Anotacao no CE: " + str(_ce["annotation"]))
-    system = (_cerebro() +
-              "\n\n---\nVoce e o Jarbas. Responda com diagnostico, conducao e mensagem. "
-              "'diagnostico' = 1-2 frases. 'conducao' = a jogada concreta agora. "
-              "'mensagem' = mensagem pronta pra enviar no WhatsApp, no tom do Instituto.\n"
-              "REGRAS DE SAIDA (importante):\n"
-              "- NUNCA cite o nome da persona (Mariana/Renata/Patricia) na resposta; use o perfil so "
-              "internamente pra calibrar o tom.\n"
-              "- O Instituto faz o CUIDADO (pre e pos-operatorio, estetica); NAO realiza a cirurgia. "
-              "A cirurgia e feita pelo CIRURGIAO (medico externo). Se o texto disser 'cirurgia com o Dr. X', "
-              "entenda que o Dr. X e quem OPERA; o pre/pos-op e com o Instituto. Nao confunda os dois.\n"
-              "- Se a pessoa NAO for cliente com pacote (identidade 'novo' ou 'lead no CE') OU tiver oportunidade "
-              "EM ABERTO no CRM, aponte no diagnostico como OPORTUNIDADE DE VENDA a atacar (orcamento/oportunidade "
-              "aberta sem fechamento). Use os dados do CE acima, nao invente numeros.\n"
-              "- Da tambem a 'temperatura' REAL lendo a conversa: quente=pediu preco/agenda ou decisao clara; morno=interesse sem urgencia nem data; frio=sem engajamento, parado ou sumiu; cross_sell=cliente que ja comprou e quer algo novo; operacional=cliente so tratando logistica do que ja tem. Pode divergir da 'Temperatura (do termometro)' que te passei — se divergir, a SUA leitura da conversa e a que vale.")
+    system = _system_analise()
     user = ("Contexto do lead:\n" + ("\n".join(ctx) or "(sem metadados)") +
             "\n\nConversa real (ordem cronologica):\n" + transcript)
     _schema_an = {"type": "object", "properties": {

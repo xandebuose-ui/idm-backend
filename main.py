@@ -1625,6 +1625,26 @@ def calibracao_teste_audio():
     _SONDA["t"] = _tm.time()
     return _cals.teste_audio()
 
+@app.get("/calibracao/previa_status")
+def calibracao_previa_status():
+    """28/11: estado da previa e do lote (sem nomes): datas, contagens, envio."""
+    db = _fw._get_db()
+    g = lambda c, d: (db.collection(c).document(d).get().to_dict() or {})
+    pv = g("calib_estado", "previa_28nov"); lt = g("calib_estado", "backfill_lote")
+    out = {"previa": {k: pv.get(k) for k in ("estado", "inicio", "fim", "r", "envio", "erro")},
+           "lote": {k: lt.get(k) for k in ("estado", "enviado_em", "n", "cortados_pelo_teto", "gravados", "custo_usd", "coletado_em")}}
+    try:
+        docs = [d for d in db.collection("jarbas_calibracao").stream()]
+        out["resumos"] = [{"semana": d.id, "previa": (d.to_dict() or {}).get("previa"), "gerado_em": (d.to_dict() or {}).get("gerado_em"),
+                           "total": ((d.to_dict() or {}).get("numeros") or {}).get("total"),
+                           "classe": ((d.to_dict() or {}).get("numeros") or {}).get("classe"),
+                           "erro_q": ((d.to_dict() or {}).get("qualitativo") or {}).get("erro"),
+                           "n_propostas": len((d.to_dict() or {}).get("propostas") or []),
+                           "tam_texto": len((d.to_dict() or {}).get("texto") or "")} for d in docs]
+    except Exception as e:
+        out["resumos_erro"] = repr(e)[:100]
+    return out
+
 @app.get("/calibracao/status")
 def calibracao_status():
     """27/11: estado da calibracao do Jarbas (so contagens, sem PII)."""

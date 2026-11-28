@@ -115,6 +115,54 @@ def _audios_no_banco(n_recentes=3, n_antigos=3):
             break
     return rec + ant
 
+def _mascara(v):
+    if not isinstance(v, str):
+        return type(v).__name__
+    return re.sub(r"[A-Za-z]", "a", re.sub(r"[0-9]", "9", v))[:160]
+
+_CANDS = ("{c}/{p}", "{c}/file/{p}", "{c}/files/{p}", "{c}/storage/{p}", "{c}/upload/{p}", "{c}/uploads/{p}",
+          "{c}/media/{p}", "{c}/file?path={q}", "{c}/files/download?path={q}", "{c}/storage/signed-url?path={q}",
+          "{c}/conversation/file/{p}", "{c}/message/file/{p}", "{c}/conversation/messages/file?filePath={q}")
+
+def sonda_audio(n=2):
+    """Descobre como a CliniChat serve o arquivo do audio (filePath). Reporta so formato e status, sem dado."""
+    import urllib.request, urllib.error, urllib.parse, motor_cruzamento as _cruz
+    tok = _fw.get_token()
+    out = []
+    for a in _audios_no_banco(1, 1)[:n]:
+        it, err = _achar_item(a["cid"], a["mid"])
+        if not it:
+            out.append({"erro": err}); continue
+        fp = it.get("filePath"); fm = it.get("fileMeta") or {}
+        r = {"filePath_formato": _mascara(fp), "fileMeta_chaves": sorted(fm.keys()) if isinstance(fm, dict) else _mascara(fm),
+             "fileMeta_mime": (fm.get("mimetype") or fm.get("mimeType") or fm.get("type")) if isinstance(fm, dict) else None,
+             "content_formato": _mascara(it.get("content")), "thumb_formato": _mascara(it.get("fileThumbnail")), "tentativas": []}
+        if isinstance(fp, str) and fp:
+            if fp.lower().startswith("http"):
+                urls = [fp]
+            else:
+                urls = [x.format(c=_cruz.CLINI, p=fp.lstrip("/"), q=urllib.parse.quote(fp, safe="")) for x in _CANDS]
+            for u in urls:
+                for auth in (True, False):
+                    hdr = {"User-Agent": "Mozilla/5.0"}
+                    if auth and tok:
+                        hdr["Authorization"] = "Bearer " + tok
+                    st = ct = n_b = None
+                    try:
+                        with urllib.request.urlopen(urllib.request.Request(u, headers=hdr), timeout=20) as resp:
+                            st, ct = resp.status, resp.headers.get("Content-Type"); n_b = len(resp.read(2000000))
+                    except urllib.error.HTTPError as e:
+                        st = e.code
+                    except Exception as e:
+                        st = repr(e)[:50]
+                    r["tentativas"].append({"modelo": _mascara(u.replace(fp, "<P>").replace(urllib.parse.quote(fp, safe=""), "<P>")),
+                                            "auth": auth, "status": st, "ctype": ct, "bytes": n_b})
+                    if st == 200 and n_b and n_b > 1000 and "json" not in str(ct):
+                        break
+        out.append(r)
+    ST["sonda_audio"] = {"em": _c._iso(), "r": out}
+    return ST["sonda_audio"]
+
 def teste_audio():
     out = []
     for a in _audios_no_banco():

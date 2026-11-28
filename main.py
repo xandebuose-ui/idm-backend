@@ -1606,6 +1606,16 @@ def api_leads_feedback(conv_id: str, voto: int, motivo: str = "", texto: str = "
     import calibracao as _calib
     return _calib.registrar_feedback(conv_id, 1 if voto else 0, motivo, texto, uid, perfil.get("name"))
 
+_SONDA = {"t": 0.0}
+@app.get("/calibracao/sonda_audio")
+def calibracao_sonda_audio():
+    """28/11: descobre como a CliniChat serve o arquivo de audio. So formato/status, sem dado. 1x a cada 3 min."""
+    import time as _tm, calib_semana as _cals
+    if _tm.time() - _SONDA["t"] < 180:
+        return _cals.ST.get("sonda_audio") or {"aguarde": True}
+    _SONDA["t"] = _tm.time()
+    return _cals.sonda_audio()
+
 @app.get("/calibracao/status")
 def calibracao_status():
     """27/11: estado da calibracao do Jarbas (so contagens, sem PII)."""

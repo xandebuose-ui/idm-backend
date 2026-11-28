@@ -536,7 +536,7 @@ def _aviso_cracha_auto(agora, motivo, ti, teste=False):
         hh = ti.get("expira_em_horas")
         if teste:
             k = "cracha_auto_teste_" + agora.date().isoformat()
-            txt = ("🧪 TESTE (pode ignorar) — assim chega o aviso real:\n\n⚠️ Jarbas: a renovação automática do crachá da CliniChat FALHOU (exemplo). "
+            txt = ("🧪 TESTE (pode ignorar). Assim chega o aviso real:\n\n⚠️ Jarbas: a renovação automática do crachá da CliniChat FALHOU (exemplo). "
                    "O crachá atual ainda vale %s h. Provável causa: Senha IDM vencida. "
                    "Renove a Senha IDM pelo favorito no notebook com o Clinic Expert aberto."
                    % (("%d" % int(hh)) if hh is not None else "?"))

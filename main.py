@@ -271,6 +271,13 @@ async def webhook_tintim(request: Request, k: str = ""):
 # ---------------- Meta Ads (token do usuario do sistema, so leitura) ----------------
 import meta_ads as _meta
 
+@app.get("/meta_anuncios")
+def meta_anuncios(k: str = "", campanha: str = "", bruto: int = 0):
+    """So leitura: campanhas e anuncios do Meta (status real, criacao, gasto, frase pre-preenchida). Protegido por chave."""
+    if not TINTIM_WEBHOOK_KEY or k != TINTIM_WEBHOOK_KEY:
+        raise HTTPException(status_code=401, detail="nao autorizado")
+    return _meta.anuncios(campanha or None, bool(bruto))
+
 @app.get("/meta_status")
 def meta_status():
     return _meta.status()

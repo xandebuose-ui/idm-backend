@@ -1,0 +1,435 @@
+# -*- coding: utf-8 -*-
+"""
+IDM - MONITOR FINANCEIRO DOS E-MAILS DA EMPRESA (28/11/2026, aprovado pelo Xandao).
+
+Entrada: um Apps Script em cada conta da Dayane (dmmasterclinic / dradayanemafra) manda para
+POST /webhook/financeiro?k=<FIN_WEBHOOK_KEY> cada e-mail das categorias monitoradas, com os
+cabecalhos de autenticacao (SPF/DKIM/DMARC), o texto e o PDF do boleto (base64), e o link do
+arquivo ja salvo no Drive (FINANCEIRO/CONTAS A PAGAR/AAAA/MM-AA).
+
+Processamento (so com FIN_ON=1):
+  1. triagem por IA (Haiku; Sonnet so quando duvidoso): categoria, real x golpe x propaganda,
+     urgencia e dados do boleto (fornecedor, valor, vencimento, NF, linha digitavel);
+  2. boleto real -> conferencia com o contas a pagar do Clinic Expert (API oficial, CE_API_KEY):
+     igual / vencimento divergente / valor divergente / nao lancado / fornecedor novo;
+  3. urgente (juridico, negativacao, protesto, disputa) -> WhatsApp na hora (diario.enviar);
+  4. 08h00: resumo diario no WhatsApp (contas a pagar 7 dias, vencidas, a receber, divergencias,
+     sugestoes pendentes de aprovacao, fornecedores novos).
+
+MODO: FIN_MODO=sugestao (padrao, 2 semanas de supervisao): NADA e gravado no CE, so sugerido.
+Rotinas respeitam a pausa do IDM (0h-6h). Colecoes: fin_emails, fin_sugestoes, fin_meta.
+Peca isolada: nao toca em termometro, coletor, diario (so usa diario.enviar) nem calibracao.
+"""
+import os, re, json, hmac, base64, unicodedata, datetime as dt, threading
+import urllib.request as _ur
+
+from fastapi import APIRouter, Header, Request, HTTPException
+from fastapi.responses import JSONResponse
+
+import firebase_writer as _fw
+
+router = APIRouter()
+
+LIGADO = os.environ.get("FIN_ON", "0") == "1"
+MODO = os.environ.get("FIN_MODO", "sugestao")          # sugestao | automatico (automatico ainda nao implementado)
+WEBHOOK_KEY = os.environ.get("FIN_WEBHOOK_KEY", "")
+ADMIN_SECRET = os.environ.get("WEBHOOK_SECRET", "")
+MODELO_TRIAGEM = os.environ.get("FIN_MODEL_TRIAGEM", "claude-haiku-5-5")
+MODELO_DUVIDA = os.environ.get("FIN_MODEL_DUVIDA", os.environ.get("JARBAS_MODEL", "claude-sonnet-5-5"))
+CE = "https://api.clinicaexperts.com.br/api/v1"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0 Safari/537.36"
+COLL, SUG, META = "fin_emails", "fin_sugestoes", "fin_meta"
+LIMITE_PDF = 850_000   # Firestore aceita 1 MB por doc
+
+# nome fantasia / remetente -> razao social cadastrada no CE (cresce com o uso; tambem em fin_meta/apelidos)
+APELIDOS = {
+    "profline": "higicenter",
+    "profline higiene": "higicenter",
+    "elis": "elis",
+    "atmosfera": "elis",
+    "conteleve": "conteleve",
+    "psv": "psv empreendimentos",
+    "master expresso": "master expresso",
+}
+# disputas em andamento: monitoradas, mas fora da conferencia com o CE
+SEM_CONFERENCIA = ("provincia",)
+
+ST = {"ligado": LIGADO, "modo": MODO, "recebidos": 0, "processados": 0, "urgentes_enviados": 0,
+      "falhas_envio": 0, "ultimo_proc": None, "ultimo_resumo": None, "erro": None}
+
+# ----------------------------------------------------------------- utilidades
+def _agora_sp():
+    return dt.datetime.utcnow() - dt.timedelta(hours=3)
+
+def _norm(s):
+    s = "".join(c for c in unicodedata.normalize("NFD", (s or "").lower()) if unicodedata.category(c) != "Mn")
+    s = re.sub(r"\b(ltda|me|epp|eireli|s/?a|sa|com|comercial|comercio|distribuidora|dist|de|do|da|e)\b", " ", s)
+    return re.sub(r"[^a-z0-9 ]", " ", s).split()
+
+def _apelido(nome):
+    n = " ".join(_norm(nome))
+    for k, v in _apelidos().items():
+        if k in n:
+            return v
+    return n
+
+_CACHE_AP = {"em": None, "v": None}
+
+def _apelidos():
+    agora = dt.datetime.utcnow()
+    if _CACHE_AP["v"] is not None and (agora - _CACHE_AP["em"]).total_seconds() < 600:
+        return _CACHE_AP["v"]
+    a = dict(APELIDOS)
+    try:
+        d = _fw._get_db().collection(META).document("apelidos").get()
+        if d.exists:
+            a.update({k.lower(): v.lower() for k, v in (d.to_dict() or {}).items()})
+    except Exception:
+        pass
+    _CACHE_AP.update(em=agora, v=a)
+    return a
+
+def _mesmo_fornecedor(a, b):
+    ta, tb = set(_apelido(a).split()), set(_apelido(b).split())
+    return bool(ta and tb and (ta <= tb or tb <= ta or len(ta & tb) >= 2))
+
+def _brl(centavos):
+    v = (centavos or 0) / 100.0
+    return "R$ " + ("{:,.2f}".format(v)).replace(",", "X").replace(".", ",").replace("X", ".")
+
+def _admin(x_idm_secret):
+    return bool(ADMIN_SECRET and x_idm_secret and hmac.compare_digest(x_idm_secret, ADMIN_SECRET))
+
+def _enviar(texto):
+    import diario as _d
+    try:
+        r = _d.enviar(texto)
+    except Exception as e:
+        r = {"ok": False, "erro": repr(e)[:160]}
+    if r.get("ok"):
+        return True
+    ST["falhas_envio"] += 1
+    ST["erro"] = "WhatsApp falhou: %s" % (r.get("erro") or "")[:120]
+    return False
+
+# ----------------------------------------------------------------- entrada (Apps Script)
+@router.post("/webhook/financeiro")
+async def webhook_financeiro(request: Request, k: str = ""):
+    if not WEBHOOK_KEY:
+        raise HTTPException(status_code=503, detail="FIN_WEBHOOK_KEY nao configurada")
+    if not hmac.compare_digest(k or "", WEBHOOK_KEY):
+        raise HTTPException(status_code=401, detail="unauthorized")
+    p = await request.json()
+    conta = re.sub(r"[^a-z0-9]", "", (p.get("conta") or "x").lower())[:30]
+    mid = re.sub(r"[^A-Za-z0-9_-]", "", str(p.get("msg_id") or ""))[:80]
+    if not mid:
+        raise HTTPException(status_code=422, detail="msg_id obrigatorio")
+    anexos = []
+    for a in (p.get("anexos") or [])[:5]:
+        b64 = a.get("b64") or ""
+        anexos.append({"nome": (a.get("nome") or "")[:120], "mime": a.get("mime") or "",
+                       "drive_url": a.get("drive_url") or "",
+                       "b64": b64 if len(b64) < LIMITE_PDF else "", "grande_demais": len(b64) >= LIMITE_PDF})
+    doc = {
+        "conta": conta, "msg_id": mid, "thread_id": p.get("thread_id") or "",
+        "de": (p.get("de") or "")[:200], "responder_a": (p.get("responder_a") or "")[:200],
+        "assunto": (p.get("assunto") or "")[:300], "data": p.get("data") or "",
+        "autenticacao": (p.get("autenticacao") or "")[:2000],
+        "texto": (p.get("texto") or "")[:12000], "anexos": anexos,
+        "status": "novo", "recebido_em": dt.datetime.utcnow().isoformat(timespec="seconds") + "Z",
+    }
+    ref = _fw._get_db().collection(COLL).document("%s_%s" % (conta, mid))
+    if ref.get().exists:
+        return {"ok": True, "duplicado": True}
+    ref.set(doc)
+    ST["recebidos"] += 1
+    if LIGADO:
+        threading.Thread(target=processar_pendentes, daemon=True).start()
+    return {"ok": True}
+
+# ----------------------------------------------------------------- triagem por IA
+_FERRAMENTA = {
+    "name": "triagem",
+    "description": "Classifica um e-mail recebido pela empresa DM Master Clinic Ltda (Instituto Dayane Mafra).",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "categoria": {"type": "string", "enum": ["juridico", "negativacao", "disputa", "conta_pagar",
+                                                      "recebimento", "orgao_publico", "banco", "propaganda", "outro"]},
+            "legitimidade": {"type": "string", "enum": ["real", "golpe", "propaganda", "duvidoso"]},
+            "motivo_legitimidade": {"type": "string"},
+            "urgencia": {"type": "string", "enum": ["imediata", "diaria", "ignorar"]},
+            "resumo": {"type": "string", "description": "1 linha, portugues, sem travessao"},
+            "fornecedor": {"type": "string"}, "cnpj": {"type": "string"},
+            "valor_centavos": {"type": "integer"}, "vencimento": {"type": "string", "description": "AAAA-MM-DD"},
+            "documento": {"type": "string", "description": "numero da NF ou titulo"},
+            "linha_digitavel": {"type": "string"},
+        },
+        "required": ["categoria", "legitimidade", "motivo_legitimidade", "urgencia", "resumo"],
+    },
+}
+
+_SISTEMA = """Voce tria e-mails da empresa DM Master Clinic Ltda (CNPJ 05.575.588/0001-25), clinica em Barueri/SP.
+Regras de legitimidade:
+- Use os cabecalhos de autenticacao: SPF/DKIM/DMARC 'fail' ou dominio do remetente diferente da empresa citada = forte sinal de golpe.
+- O INPI nunca envia boleto. "Edicao anual de marcas", "guia de marcas" e similares sao golpe.
+- Ofertas do Serasa (limpa nome, desconto, sabadao) sao propaganda; "nova anotacao no CNPJ" do dominio oficial do Serasa e real e urgente.
+- Boleto: confira se o beneficiario bate com a empresa remetente e se o valor e o vencimento do boleto batem com o e-mail.
+Categorias urgentes (urgencia=imediata): processo, intimacao, citacao, notificacao extrajudicial, protesto em cartorio,
+negativacao/anotacao no CNPJ, e qualquer coisa da Provincia Marcas (disputa em andamento).
+Contas a pagar e recebimentos normais: urgencia=diaria. Propaganda e golpe: urgencia=ignorar (golpe ainda e reportado no resumo).
+Valores sempre em centavos. Datas em AAAA-MM-DD. Nunca invente dado que nao esta no e-mail ou no PDF."""
+
+def _triar(doc, modelo):
+    import anthropic
+    cli = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=1, timeout=90)
+    conteudo = [{"type": "text", "text": "De: %s\nResponder a: %s\nAssunto: %s\nData: %s\nAutenticacao: %s\n\nCorpo:\n%s" % (
+        doc.get("de"), doc.get("responder_a"), doc.get("assunto"), doc.get("data"),
+        doc.get("autenticacao") or "(nao informado)", doc.get("texto") or "")}]
+    for a in doc.get("anexos") or []:
+        if a.get("b64") and "pdf" in (a.get("mime") or "").lower():
+            conteudo.append({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": a["b64"]}})
+    msg = cli.messages.create(model=modelo, max_tokens=800, system=_SISTEMA, tools=[_FERRAMENTA],
+                              tool_choice={"type": "tool", "name": "triagem"},
+                              messages=[{"role": "user", "content": conteudo}])
+    for b in msg.content:
+        if getattr(b, "type", "") == "tool_use":
+            return dict(b.input)
+    raise RuntimeError("triagem sem resposta estruturada")
+
+# ----------------------------------------------------------------- Clinic Expert
+def _ce_get(path):
+    k = (os.environ.get("CE_API_KEY") or "").strip()
+    rq = _ur.Request(CE + path, headers={"Authorization": "Bearer " + k, "User-Agent": UA, "Accept": "application/json"})
+    with _ur.urlopen(rq, timeout=60) as r:
+        return json.loads(r.read().decode("utf-8", "ignore") or "{}")
+
+def _contas(ini, fim):
+    out, p = [], 1
+    while p < 40:
+        d = _ce_get("/bills?starts_at=%sT00:00:00-03:00&ends_at=%sT23:59:59-03:00&page=%d" % (ini, fim, p))
+        itens = d.get("data") or []
+        out += itens
+        if len(itens) < 100:
+            break
+        p += 1
+    return out
+
+def _parcelas(conta):
+    for pm in conta.get("payment_methods") or []:
+        for x in pm.get("parcels") or []:
+            yield x
+
+def _eh_receita(c):
+    cat = ((c.get("category") or {}).get("name") or "").lower()
+    return c.get("type") in ("Venda", "Receita") or cat.startswith("receita")
+
+def conferir_ce(t):
+    """Compara o boleto triado com o contas a pagar do CE. Nao grava nada."""
+    forn, val, venc = t.get("fornecedor") or "", t.get("valor_centavos"), t.get("vencimento")
+    if any(s in " ".join(_norm(forn)) for s in SEM_CONFERENCIA):
+        return {"resultado": "fora_da_conferencia"}
+    if not (forn and val and venc):
+        return {"resultado": "dados_incompletos"}
+    v = dt.date.fromisoformat(venc[:10])
+    contas = _contas((v - dt.timedelta(days=75)).isoformat(), (v + dt.timedelta(days=20)).isoformat())
+    do_forn = [c for c in contas if not _eh_receita(c) and _mesmo_fornecedor(forn, (c.get("person") or {}).get("name") or c.get("description") or "")]
+    if not do_forn:
+        return {"resultado": "fornecedor_novo" if not _fornecedor_existe(forn) else "nao_lancado", "fornecedor": forn}
+    melhor = None
+    for c in do_forn:
+        for x in _parcelas(c):
+            dv = dt.date.fromisoformat((x.get("due_date") or "")[:10]) if x.get("due_date") else None
+            dif_d = abs((dv - v).days) if dv else 999
+            dif_v = abs((x.get("final_amount") or 0) - val)
+            cand = (dif_v > 100, dif_d, c, x, dv)
+            if melhor is None or cand[:2] < melhor[:2]:
+                melhor = cand
+    _, dif_d, c, x, dv = melhor
+    base = {"conta_uuid": c.get("uuid"), "parcela_uuid": x.get("uuid"), "descricao": c.get("description"),
+            "fornecedor_ce": (c.get("person") or {}).get("name"), "valor_ce": x.get("final_amount"),
+            "vencimento_ce": dv.isoformat() if dv else None, "status_ce": x.get("status")}
+    if abs((x.get("final_amount") or 0) - val) <= 100 and dif_d <= 3:
+        base["resultado"] = "igual"
+    elif abs((x.get("final_amount") or 0) - val) <= 100 and dif_d <= 45:
+        base["resultado"] = "vencimento_divergente"
+    elif dif_d <= 3:
+        base["resultado"] = "valor_divergente"
+    else:
+        base["resultado"] = "nao_lancado"
+        base["person_uuid"] = (c.get("person") or {}).get("uuid")
+        base["categoria_uuid"] = (c.get("category") or {}).get("uuid")
+    return base
+
+def _fornecedor_existe(forn):
+    hoje = _agora_sp().date()
+    try:
+        for c in _contas((hoje - dt.timedelta(days=200)).isoformat(), (hoje + dt.timedelta(days=60)).isoformat()):
+            if _mesmo_fornecedor(forn, (c.get("person") or {}).get("name") or ""):
+                return True
+    except Exception:
+        return True   # na duvida nao chama de novo
+    return False
+
+# ----------------------------------------------------------------- processamento
+def _texto_urgente(doc, t):
+    return "🔴 *Alerta financeiro / jurídico*\n%s\n\nDe: %s\nAssunto: %s\nConta: %s\nAvaliação: %s (%s)" % (
+        t.get("resumo"), doc.get("de"), doc.get("assunto"), doc.get("conta"),
+        t.get("legitimidade"), t.get("motivo_legitimidade"))
+
+_TRAVA = threading.Lock()
+
+def processar_pendentes(limite=15):
+    if not LIGADO or not _TRAVA.acquire(blocking=False):
+        return {"ok": False, "motivo": "desligado ou ja rodando"}
+    try:
+        db = _fw._get_db()
+        feitos = 0
+        for snap in db.collection(COLL).where("status", "==", "novo").limit(limite).stream():
+            doc = snap.to_dict() or {}
+            try:
+                t = _triar(doc, MODELO_TRIAGEM)
+                if t.get("legitimidade") == "duvidoso":
+                    t = _triar(doc, MODELO_DUVIDA)
+                    t["modelo"] = MODELO_DUVIDA
+                conf = None
+                if t.get("categoria") == "conta_pagar" and t.get("legitimidade") == "real":
+                    conf = conferir_ce(t)
+                    if conf.get("resultado") not in ("igual", "fora_da_conferencia", "dados_incompletos"):
+                        db.collection(SUG).document(snap.id).set({
+                            "email": snap.id, "triagem": t, "conferencia": conf, "modo": MODO,
+                            "status": "pendente_aprovacao", "criado_em": dt.datetime.utcnow().isoformat() + "Z",
+                            "drive": [a.get("drive_url") for a in doc.get("anexos") or [] if a.get("drive_url")]})
+                avisado = False
+                if t.get("urgencia") == "imediata" and t.get("legitimidade") in ("real", "duvidoso"):
+                    avisado = _enviar(_texto_urgente(doc, t))
+                    if avisado:
+                        ST["urgentes_enviados"] += 1
+                upd = {"status": "processado", "triagem": t, "conferencia": conf, "avisado": avisado,
+                       "processado_em": dt.datetime.utcnow().isoformat() + "Z"}
+                for a in doc.get("anexos") or []:
+                    a["b64"] = ""          # PDF ja lido; fica so o link do Drive
+                upd["anexos"] = doc.get("anexos") or []
+                snap.reference.update(upd)
+                feitos += 1
+            except Exception as e:
+                snap.reference.update({"status": "erro", "erro": repr(e)[:300]})
+                ST["erro"] = repr(e)[:200]
+        ST["processados"] += feitos
+        ST["ultimo_proc"] = _agora_sp().isoformat(timespec="minutes")
+        return {"ok": True, "processados": feitos}
+    finally:
+        _TRAVA.release()
+
+# ----------------------------------------------------------------- resumo diario 08h
+def montar_resumo():
+    hoje = _agora_sp().date()
+    contas = _contas((hoje - dt.timedelta(days=60)).isoformat(), (hoje + dt.timedelta(days=10)).isoformat())
+    pagar, vencidas, receber = [], [], []
+    for c in contas:
+        nome = (c.get("person") or {}).get("name") or c.get("description") or "?"
+        for x in _parcelas(c):
+            if x.get("status") != "open" or not x.get("due_date") or not (x.get("final_amount") or 0):
+                continue
+            dv = dt.date.fromisoformat(x["due_date"][:10])
+            linha = (dv, nome, x.get("final_amount") or 0)
+            if _eh_receita(c):
+                if hoje <= dv <= hoje + dt.timedelta(days=7):
+                    receber.append(linha)
+            elif dv < hoje:
+                vencidas.append(linha)
+            elif dv <= hoje + dt.timedelta(days=7):
+                pagar.append(linha)
+    db = _fw._get_db()
+    sugs = [s.to_dict() for s in db.collection(SUG).where("status", "==", "pendente_aprovacao").limit(30).stream()]
+    ontem = (dt.datetime.utcnow() - dt.timedelta(days=1)).isoformat()
+    emails = [e.to_dict() for e in db.collection(COLL).where("processado_em", ">=", ontem).limit(200).stream()]
+    golpes = [e for e in emails if (e.get("triagem") or {}).get("legitimidade") == "golpe"]
+    receb = [e for e in emails if (e.get("triagem") or {}).get("categoria") == "recebimento"]
+
+    def bloco(titulo, linhas, limite=15):
+        if not linhas:
+            return "*%s:* nenhuma" % titulo
+        tot = sum(l[2] for l in linhas)
+        s = "*%s (%d · %s):*" % (titulo, len(linhas), _brl(tot))
+        for dv, nome, v in sorted(linhas)[:limite]:
+            s += "\n%s · %s · %s" % (dv.strftime("%d/%m"), nome[:40], _brl(v))
+        if len(linhas) > limite:
+            s += "\n(+%d)" % (len(linhas) - limite)
+        return s
+
+    partes = ["💰 *Financeiro do dia · %s*%s" % (hoje.strftime("%d/%m"), " (modo supervisionado)" if MODO == "sugestao" else ""),
+              bloco("Vencidas em aberto no CE", vencidas),
+              bloco("A pagar nos próximos 7 dias", pagar),
+              bloco("A receber nos próximos 7 dias (valores do CE)", receber, 8)]
+    if receb:
+        partes.append("*Recebimentos avisados por e-mail (24h):* %d" % len(receb))
+    if sugs:
+        s = "*Para você aprovar (%d):*" % len(sugs)
+        for g in sugs[:10]:
+            t, c = g.get("triagem") or {}, g.get("conferencia") or {}
+            r = c.get("resultado")
+            if r == "vencimento_divergente":
+                s += "\n%s · CE vence %s, boleto vence %s → corrigir?" % (c.get("fornecedor_ce") or t.get("fornecedor"), c.get("vencimento_ce"), t.get("vencimento"))
+            elif r == "valor_divergente":
+                s += "\n%s · CE %s, boleto %s → corrigir?" % (c.get("fornecedor_ce") or t.get("fornecedor"), _brl(c.get("valor_ce")), _brl(t.get("valor_centavos")))
+            elif r == "nao_lancado":
+                s += "\n%s · %s venc. %s não está no CE → lançar?" % (t.get("fornecedor"), _brl(t.get("valor_centavos")), t.get("vencimento"))
+            elif r == "fornecedor_novo":
+                s += "\n%s · fornecedor novo, cadastrar no CE" % t.get("fornecedor")
+        partes.append(s)
+    if golpes:
+        partes.append("*Golpes barrados (24h):* %d" % len(golpes))
+    return "\n\n".join(partes)
+
+def enviar_resumo():
+    if not LIGADO:
+        return {"ok": False, "motivo": "desligado"}
+    try:
+        ok = _enviar(montar_resumo())
+        ST["ultimo_resumo"] = {"em": _agora_sp().isoformat(timespec="minutes"), "ok": ok}
+        return {"ok": ok}
+    except Exception as e:
+        ST["erro"] = repr(e)[:200]
+        return {"ok": False, "erro": repr(e)[:200]}
+
+# ----------------------------------------------------------------- rotas de gestao (segredo do Render)
+@router.get("/financeiro/status")
+def rota_status(x_idm_secret: str = Header(default="")):
+    if not _admin(x_idm_secret):
+        raise HTTPException(status_code=401, detail="unauthorized")
+    return dict(ST, webhook_configurado=bool(WEBHOOK_KEY))
+
+@router.get("/financeiro/previa")
+def rota_previa(x_idm_secret: str = Header(default="")):
+    if not _admin(x_idm_secret):
+        raise HTTPException(status_code=401, detail="unauthorized")
+    try:
+        return {"texto": montar_resumo()}
+    except Exception as e:
+        return JSONResponse({"erro": repr(e)[:300]}, status_code=200)
+
+@router.post("/financeiro/processar")
+def rota_processar(x_idm_secret: str = Header(default="")):
+    if not _admin(x_idm_secret):
+        raise HTTPException(status_code=401, detail="unauthorized")
+    return processar_pendentes()
+
+def saude():
+    return dict(ST)
+
+def iniciar(sched):
+    if sched is None:
+        return
+    try:
+        import coletor as _col
+        _col.registrar_extra("financeiro", saude)
+    except Exception:
+        pass
+    if not LIGADO:
+        print("[financeiro] instalado e DESLIGADO (FIN_ON=0)", flush=True)
+        return
+    sched.add_job(lambda: processar_pendentes() if _agora_sp().hour >= 6 else None,
+                  "interval", minutes=5, max_instances=1, coalesce=True)
+    sched.add_job(enviar_resumo, "cron", hour=8, minute=0)
+    print("[financeiro] ligado (triagem 5 min 06h-23h59, resumo 08h00, modo=%s)" % MODO, flush=True)

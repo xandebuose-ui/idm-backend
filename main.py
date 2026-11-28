@@ -1259,6 +1259,12 @@ def _debug_cruzamento_res():
 # Nao altera termometro/Jarbas/painel (seguem FONTE=clinichat ate o passo 4).
 import coletor as _coletor
 app.include_router(_coletor.router)
+try:   # 28/11: monitor financeiro dos e-mails da empresa (peca isolada, desligada por padrao: FIN_ON=0)
+    import financeiro as _fin
+    app.include_router(_fin.router)
+except Exception as _efin:
+    _fin = None
+    print('[financeiro] router nao carregou:', repr(_efin)[:120], flush=True)
 _coletor.registrar_extra("tintim_webhook", lambda: {"configurado": bool(TINTIM_WEBHOOK_KEY), **_TT_STATS})
 import enriquecedor as _enriq
 import diario as _diario
@@ -1386,6 +1392,11 @@ def _coletor_start():
             _agd.iniciar(_coletor._SCHED)
         except Exception as _ed:
             print("[donos] nao iniciou:", repr(_ed)[:120], flush=True)
+        try:
+            if _fin is not None:
+                _fin.iniciar(_coletor._SCHED)   # 28/11: monitor financeiro (FIN_ON)
+        except Exception as _efi:
+            print('[financeiro] nao iniciou:', repr(_efi)[:120], flush=True)
         try:
             import monitor_site as _msite   # 27/11: monitor do formulario do site (1 min, 06h-23h59)
             _msite.iniciar(_coletor._SCHED)

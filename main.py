@@ -686,7 +686,7 @@ def gate_check():
     try:
         _of, _cf, _on, nopps, diag = _o._indice_ce()
         g = _o.verificar_gate()
-        return {"gate": g, "diag": diag, "tem_app_jwt": _o._app_jwt() is not None}
+        return {"gate": g, "diag": diag, "tem_app_jwt": _o._app_jwt() is not None, "app_jwt": _fw.app_jwt_info()}
     except Exception as e:
         return {"erro": str(e)[:200]}
 

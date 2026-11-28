@@ -211,3 +211,22 @@ def atualizar_alerta_cracha():
     except Exception as e:
         print("[cracha] erro ao gravar alerta:", e)
     return info
+
+def app_jwt_info():
+    # 28/11: SO metadados (nunca o token): quando a Senha IDM foi guardada e de onde veio.
+    db = _get_db()
+    if db is None:
+        return {}
+    try:
+        d = db.collection(_TOKEN_COLL).document(_APPJWT_DOC).get()
+        if not d.exists:
+            return {"tem": False}
+        x = d.to_dict() or {}
+        tok = x.get("token") or ""
+        import time
+        em = x.get("atualizado_em")
+        return {"tem": bool(tok), "id": (tok.split("|")[0] if "|" in tok else None),
+                "guardado_em": em, "idade_dias": round((time.time() - em) / 86400, 1) if em else None,
+                "origem": x.get("origem")}
+    except Exception as e:
+        return {"erro": str(e)[:80]}

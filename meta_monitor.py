@@ -28,7 +28,7 @@ def _now():
 def _norm(s):
     s = unicodedata.normalize("NFKD", (s or "").lower())
     s = "".join(c for c in s if not unicodedata.combining(c))
-    return re.sub(r"[^a-z0-9 ]+", " ", re.sub(r"\s+", " ", s)).strip()
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", s)).strip()
 
 
 def frase_do_anuncio(item):
@@ -228,6 +228,24 @@ def rodar(motivo="poll"):
                             "avisado_em_local": (_now() - dt.timedelta(hours=3)).isoformat(timespec="seconds") + "-03:00"})
             ref.set(doc, merge=True)
         ST.update({"anuncios": len(anuncios), "ativos": sum(1 for a in anuncios if a.get("status_efetivo") == "ACTIVE")})
+        # frase oficial de cada campanha = a do Meta (preferindo anuncio ativo); atualiza o registro de campanhas
+        try:
+            import abertura as _ab
+            por_camp = {}
+            for a in anuncios:
+                if a["_frase"]:
+                    por_camp.setdefault(a.get("campanha_id"), []).append((a.get("status_efetivo") == "ACTIVE", a["_frase"]))
+            for cid, lst in por_camp.items():
+                c = camps.get(cid) or {}
+                lst.sort(key=lambda x: not x[0])
+                ref = db.collection("escuta_campanhas").document(_ab.chave_campanha(c.get("name")))
+                s0 = ref.get()
+                if c.get("effective_status") == "ACTIVE":
+                    _prepara_campanha(c.get("name"), lst[0][1])
+                elif s0.exists and (s0.to_dict() or {}).get("frase") != lst[0][1][:200]:
+                    ref.set({"frase": lst[0][1][:200], "fonte_frase": "meta"}, merge=True)
+        except Exception as e:
+            print("[meta_monitor] frase das campanhas:", repr(e)[:120], flush=True)
         if base:
             est_ref.set({"linha_base_em": _now().isoformat() + "Z", "anuncios": len(anuncios)}, merge=True)
             ST.update({"ok": True, "erro": None, "linha_base": True})

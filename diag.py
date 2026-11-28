@@ -77,3 +77,46 @@ def diag():
             probes[name]=ee
         out["probe_token_clinichat"]=probes
     return JSONResponse(out)
+
+
+@router.get("/diag_chave")
+def diag_chave():
+    # 28/11: a CHAVE DE API (nao vence) abre as mesmas portas que a Senha IDM (app_jwt)?
+    # So leitura. Mostra apenas status e sim/nao; nunca dados de pacientes nem tokens.
+    key = (os.environ.get("CE_API_KEY") or "").strip()
+    if not key:
+        return JSONResponse({"erro": "sem CE_API_KEY no ambiente"})
+    H = {"Authorization": "Bearer " + key, "clinic-reference": os.environ.get("CE_CLINIC_REF", "6TQ4D")}
+    out = {"chave_final": key[-4:]}
+    def _j(bd):
+        try: return json.loads(bd)
+        except Exception: return None
+    # 1) cracha: /api/professional
+    st, bd = _req("GET", "https://api.clinicaexperts.com.br/api/professional?clinic-reference=6TQ4D", headers=H)
+    j = _j(bd) if st == 200 else None
+    tem = False
+    try: tem = bool(j["professional"]["clinic_permissions"]["clini_chat"]["jwt"])
+    except Exception: pass
+    out["cracha_via_professional"] = {"status": st, "veio_cracha": tem, "msg": None if st == 200 else (bd or "")[:120]}
+    # 2) CRM interno com telefone
+    st, bd = _req("GET", "https://api.clinicaexperts.com.br/api/crm/opportunity?page=1&per_page=1", headers=H)
+    j = _j(bd) if st == 200 else None
+    fone = False
+    try:
+        it = (j.get("data") or [])[0]
+        fone = bool((it.get("customer") or {}).get("phone"))
+    except Exception: pass
+    out["crm_interno"] = {"status": st, "tem_telefone": fone, "msg": None if st == 200 else (bd or "")[:120]}
+    # 3) CRM oficial v1: o cliente vem com telefone?
+    st, bd = _req("GET", "https://api.clinicaexperts.com.br/api/v1/crm/opportunities?page=1&per_page=1", headers=H)
+    j = _j(bd) if st == 200 else None
+    campos = None
+    try:
+        it = (j.get("data") or [])[0]
+        campos = sorted(list((it.get("customer") or it.get("paciente") or it.get("patient") or {}).keys()))[:20]
+    except Exception: pass
+    out["crm_v1"] = {"status": st, "campos_do_cliente": campos, "msg": None if st == 200 else (bd or "")[:120]}
+    # 4) CliniChat direto com a chave
+    st, bd = _req("GET", "https://clinichat.clinicaexperts.com.br/contact-channel?from=0&to=1&orderBy=lastMessageTime%3ADESC&filters=%7B%7D", headers=H)
+    out["clinichat_direto"] = {"status": st, "msg": None if st == 200 else (bd or "")[:120]}
+    return JSONResponse(out)

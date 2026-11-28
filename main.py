@@ -528,13 +528,19 @@ def _buscar_cracha_no_ce():
         return None, "resposta do CE sem cracha (formato mudou?)"
     return jwt, None
 
-def _aviso_cracha_auto(agora, motivo, ti):
+def _aviso_cracha_auto(agora, motivo, ti, teste=False):
     # 28/11 (pedido do Xandao): falhou a renovacao automatica -> WhatsApp dele na hora (1x por dia);
     # e quando voltar a renovar, avisa tambem. O canal (CliniChat) ainda funciona: o cracha atual segue valido.
     try:
         db = _fw._get_db()
         hh = ti.get("expira_em_horas")
-        if motivo:
+        if teste:
+            k = "cracha_auto_teste_" + agora.date().isoformat()
+            txt = ("🧪 TESTE (pode ignorar) — assim chega o aviso real:\n\n⚠️ Jarbas: a renovação automática do crachá da CliniChat FALHOU (exemplo). "
+                   "O crachá atual ainda vale %s h. Provável causa: Senha IDM vencida. "
+                   "Renove a Senha IDM pelo favorito no notebook com o Clinic Expert aberto."
+                   % (("%d" % int(hh)) if hh is not None else "?"))
+        elif motivo:
             k = "cracha_auto_falha_" + agora.date().isoformat()
             txt = ("⚠️ Jarbas: a renovação automática do crachá da CliniChat FALHOU (%s). "
                    "O crachá atual ainda vale %s h. Provável causa: Senha IDM vencida. "
@@ -601,9 +607,12 @@ def _renovar_cracha_auto(motivo="poll", forcar=False):
 _CRACHA_AUTO_MANUAL = {"t": 0.0}
 
 @app.get("/cracha_auto")
-def cracha_auto_status(renovar: bool = False):
+def cracha_auto_status(renovar: bool = False, teste_aviso: bool = False):
     # publico, sem PII. renovar=1 forca uma renovacao (no maximo 1 a cada 10 min).
+    # teste_aviso=1 manda 1 aviso de TESTE no WhatsApp do Xandao (no maximo 1 por dia; pedido dele em 28/11).
     import time as _t
+    if teste_aviso:
+        _aviso_cracha_auto(_sp_now(), None, _fw.token_info(), teste=True)
     if renovar and _t.time() - _CRACHA_AUTO_MANUAL["t"] > 600:
         _CRACHA_AUTO_MANUAL["t"] = _t.time()
         r = _renovar_cracha_auto("manual", forcar=True)

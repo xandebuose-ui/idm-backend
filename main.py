@@ -676,6 +676,13 @@ def meta_monitor(k: str = "", rodar: int = 0):
         raise HTTPException(status_code=401, detail="nao autorizado")
     return _mmon.rodar("manual") if rodar else _mmon.status()
 
+@app.get("/meta_monitor/teste_gatilho")
+def meta_monitor_teste_gatilho(k: str = ""):
+    """Prova: cria gatilho de teste no CE, confere, remove e confere. Protegido por chave."""
+    if not TINTIM_WEBHOOK_KEY or k != TINTIM_WEBHOOK_KEY:
+        raise HTTPException(status_code=401, detail="nao autorizado")
+    return _mmon.teste_gatilho()
+
 @app.on_event("startup")
 def _cracha_auto_start():
     threading.Timer(40, _cracha_auto_agendar).start()

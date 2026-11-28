@@ -84,7 +84,68 @@ def _gatilhos_ce():
     return ((d or {}).get("data") or {}).get("crm_whatsapp_triggers") or []
 
 
-def _checa(frase, nome_camp, gatilhos, ativos_por_frase, camp_id):
+_TOLERADO = {"crm_whatsapp_triggers", "crm_contact_form"}   # o CE regrava os ids do formulario de contato a cada save
+
+
+def _settings_ce():
+    import donos as _don
+    return ((_don._req("GET", "clinic/clinic-settings") or {}).get("data")) or {}
+
+
+def _grava_gatilhos(novos):
+    """PUT do pacote completo de configuracoes trocando so os gatilhos; confere campo a campo e restaura se algo
+    alem dos gatilhos mudou. -> (ok, detalhe)"""
+    import donos as _don
+    antes = _settings_ce()
+    if not antes.get("id"):
+        return False, "nao li as configuracoes do CE"
+    corpo = dict(antes)
+    corpo["crm_whatsapp_triggers"] = novos
+    _don._req("PUT", "clinic/clinic-settings", corpo)
+    depois = _settings_ce()
+    dif = [k for k in set(antes) | set(depois) if antes.get(k) != depois.get(k) and k not in _TOLERADO]
+    if dif:
+        try:
+            _don._req("PUT", "clinic/clinic-settings", antes)
+        except Exception:
+            pass
+        return False, "o CE mudou campos inesperados %s; restaurei" % dif[:5]
+    return True, depois.get("crm_whatsapp_triggers") or []
+
+
+def cria_gatilho(frase, nome_camp, etiqueta_uuid=None):
+    """Cria no CE o gatilho de palavra-chave da frase do anuncio: abre oportunidade + etiquetas.
+    Funil pela regra de 20/10: frase de reativacao -> REATIVACAO (Respondeu); resto -> LEADS (Entrada)."""
+    import abertura as _ab
+    kw = re.sub(r"^\s*ol[aá][!,.\s]*", "", frase or "", flags=re.I).strip()[:180] or (frase or "")[:180]
+    etapa = _ab.ST_RESPONDEU if _ab._REAT.search(frase or "") else _ab.ST_ENTRADA
+    tags = [_ab.TAG["trafego"]] + ([etiqueta_uuid] if etiqueta_uuid else [])
+    atuais = _settings_ce().get("crm_whatsapp_triggers") or []
+    if any(_norm(x.get("keyword")) and _norm(x.get("keyword")) in _norm(frase) for x in atuais):
+        return True, "ja existia"
+    ok, r = _grava_gatilhos(atuais + [{"crm_pipeline_stage_id": etapa, "keyword": kw, "type": "keyword", "tags_uuids": tags}])
+    if not ok:
+        return False, r
+    criado = any(_norm(x.get("keyword")) == _norm(kw) for x in r)
+    return criado, ("palavra-chave \"%s\"" % kw) if criado else "o CE aceitou mas o gatilho nao apareceu na releitura"
+
+
+def teste_gatilho():
+    """Prova em producao: cria um gatilho de teste, confere, remove e confere de novo."""
+    kw = "TESTE IDM %s nao usar" % _now().strftime("%H%M%S")
+    atuais = _settings_ce().get("crm_whatsapp_triggers") or []
+    import abertura as _ab
+    ok1, r1 = _grava_gatilhos(atuais + [{"crm_pipeline_stage_id": _ab.ST_ENTRADA, "keyword": kw, "type": "keyword", "tags_uuids": []}])
+    criado = ok1 and any(x.get("keyword") == kw for x in r1)
+    limpo = [x for x in (r1 if ok1 else _settings_ce().get("crm_whatsapp_triggers") or []) if x.get("keyword") != kw]
+    ok2, r2 = _grava_gatilhos(limpo)
+    removido = ok2 and not any(x.get("keyword") == kw for x in r2)
+    return {"criou": criado, "removeu": removido, "gatilhos_depois": len(r2) if ok2 else None,
+            "iguais_aos_de_antes": ok2 and [x.get("keyword") for x in r2] == [x.get("keyword") for x in atuais],
+            "erro": None if (ok1 and ok2) else (r1 if not ok1 else r2)}
+
+
+def _checa(frase, nome_camp, gatilhos, ativos_por_frase, camp_id, etiqueta_uuid=None):
     """Checklist de 1 frase. -> lista de (ok_bool|None, texto)."""
     import motor_cruzamento as _cruz
     import abertura as _ab
@@ -98,12 +159,26 @@ def _checa(frase, nome_camp, gatilhos, ativos_por_frase, camp_id):
     if g:
         itens.append((True, "Gatilho no CE: existe (palavra-chave \"%s\")" % g[0].get("keyword")))
     else:
-        itens.append((False, "Gatilho no CE: NÃO existe para essa frase. O IDM abre a oportunidade sozinho, mas o gatilho do CE precisa ser criado"))
+        try:
+            ok, det = cria_gatilho(frase, nome_camp, etiqueta_uuid)
+        except Exception as e:
+            ok, det = False, repr(e)[:120]
+        if ok:
+            gatilhos.append({"type": "keyword", "keyword": frase})
+            itens.append((True, "Gatilho no CE: CRIADO agora (%s), abre oportunidade com etiquetas" % det))
+        else:
+            itens.append((False, "Gatilho no CE: não existia e NÃO consegui criar (%s). O IDM abre a oportunidade sozinho mesmo assim" % det))
     pago = _cruz._classifica_origem(frase, {}) == "trafego_pago" or bool(_ab._REAT.search(frase)) or eh_frase_de_anuncio(frase)
     itens.append((True if pago else False, "Regra de origem do IDM: %s" % ("reconhece como Tráfego pago" if pago else "NÃO reconhece")))
     outras = sorted(c for c in ativos_por_frase.get(fn, set()) if c != camp_id)
     if outras:
         itens.append((False, "Frase REPETIDA em outra campanha ativa: não dá para saber a campanha pela conversa. Cobrar frase própria do marketing"))
+    return itens
+
+
+def _checa_sem_ce(frase, nome_camp, ativos_por_frase, camp_id):
+    itens = [x for x in _checa(frase, nome_camp, [{"type": "keyword", "keyword": frase or "x"}], ativos_por_frase, camp_id) if "Gatilho no CE" not in x[1]]
+    itens.append((None, "Gatilho no CE: não consegui ler agora (Senha IDM); confiro na próxima rodada"))
     return itens
 
 
@@ -263,13 +338,16 @@ def rodar(motivo="poll"):
                 linhas = ["📣 Jarbas · Meta: novidade na campanha", "Campanha: %s (%s)" % (c.get("name"), c.get("effective_status"))]
                 for tipo, a, _c in evs:
                     rot = _prepara_campanha(c.get("name"), a["_frase"])
+                    try:
+                        import abertura as _ab
+                        _et = ((db.collection("escuta_campanhas").document(_ab.chave_campanha(c.get("name"))).get().to_dict()) or {}).get("etiqueta_uuid")
+                    except Exception:
+                        _et = None
                     linhas.append("")
                     linhas.append("%s: %s" % (NOMES[tipo], a.get("anuncio")))
                     linhas.append("Criado no Meta em %s · status %s · gasto até agora R$ %.2f"
                                   % ((a.get("criado_em") or "")[:10], a.get("status_efetivo"), a.get("gasto_total") or 0))
-                    for ok, t in _checa(a["_frase"], c.get("name"), gatilhos, ativos_por_frase, cid):
-                        if "Gatilho no CE" in t and not g_ok:
-                            ok, t = None, "Gatilho no CE: não consegui ler agora (Senha IDM); confiro na próxima rodada"
+                    for ok, t in _checa(a["_frase"], c.get("name"), gatilhos, ativos_por_frase, cid, _et if g_ok else None) if g_ok else _checa_sem_ce(a["_frase"], c.get("name"), ativos_por_frase, cid):
                         linhas.append("%s %s" % ("✅" if ok else ("❌" if ok is False else "⚠️"), t))
                     linhas.append("✅ Etiqueta de serviço no CE: %s" % (rot or "a definir pela frase"))
                 linhas.append("")

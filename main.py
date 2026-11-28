@@ -528,6 +528,30 @@ def _buscar_cracha_no_ce():
         return None, "resposta do CE sem cracha (formato mudou?)"
     return jwt, None
 
+def _aviso_cracha_auto(agora, motivo, ti):
+    # 28/11 (pedido do Xandao): falhou a renovacao automatica -> WhatsApp dele na hora (1x por dia);
+    # e quando voltar a renovar, avisa tambem. O canal (CliniChat) ainda funciona: o cracha atual segue valido.
+    try:
+        db = _fw._get_db()
+        hh = ti.get("expira_em_horas")
+        if motivo:
+            k = "cracha_auto_falha_" + agora.date().isoformat()
+            txt = ("⚠️ Jarbas: a renovação automática do crachá da CliniChat FALHOU (%s). "
+                   "O crachá atual ainda vale %s h. Provável causa: Senha IDM vencida. "
+                   "Renove a Senha IDM pelo favorito no notebook com o Clinic Expert aberto."
+                   % (motivo, ("%d" % int(hh)) if hh is not None else "?"))
+        else:
+            k = "cracha_auto_voltou_" + agora.date().isoformat()
+            txt = "✅ Jarbas: a renovação automática do crachá da CliniChat voltou a funcionar. Crachá renovado para 7 dias."
+        ref = db.collection("escuta_alertas").document(k) if db else None
+        if ref is not None and ref.get().exists:
+            return
+        r = _diario.enviar(txt)
+        if ref is not None:
+            ref.set({"enviado_em": agora.isoformat(timespec="seconds"), "ok": r.get("ok"), "erro": r.get("erro"), "motivo": motivo})
+    except Exception as e:
+        print("[cracha_auto] aviso erro:", repr(e)[:120], flush=True)
+
 def _renovar_cracha_auto(motivo="poll", forcar=False):
     if not _cracha_auto_lock.acquire(blocking=False):
         return {"ok": False, "skip": "ja rodando"}
@@ -544,6 +568,8 @@ def _renovar_cracha_auto(motivo="poll", forcar=False):
         res = _validar_e_salvar_cracha(jwt, "auto") if jwt else {"ok": False, "motivo": err}
         _CRACHA_AUTO["resultado"] = {k: v for k, v in res.items() if k != "cracha"}
         if res.get("ok"):
+            if _CRACHA_AUTO["falhas_seguidas"] >= 2:
+                _aviso_cracha_auto(agora, None, ti)       # avisa que voltou a renovar
             _CRACHA_AUTO["ultimo_ok"] = agora.isoformat(timespec="seconds")
             _CRACHA_AUTO["erro"] = None
             _CRACHA_AUTO["falhas_seguidas"] = 0
@@ -557,6 +583,8 @@ def _renovar_cracha_auto(motivo="poll", forcar=False):
         else:
             _CRACHA_AUTO["erro"] = res.get("motivo")
             _CRACHA_AUTO["falhas_seguidas"] += 1
+            if _CRACHA_AUTO["falhas_seguidas"] >= 2:      # 2 falhas seguidas (2 h) = avisa no WhatsApp
+                _aviso_cracha_auto(agora, res.get("motivo"), ti)
             try:
                 _fw._get_db().collection("escuta_alertas").document("cracha_auto").set(
                     {"ultima_falha": agora.isoformat(timespec="seconds"), "erro": res.get("motivo")}, merge=True)

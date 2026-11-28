@@ -645,6 +645,37 @@ def _cracha_auto_agendar(tentativa=0):
     except Exception as e:
         print("[cracha_auto] nao iniciou:", repr(e)[:120], flush=True)
 
+# ---------------- Monitor do Meta (28/11): campanha/anuncio novo ou que entrou no ar, 24 h ----------------
+import meta_monitor as _mmon
+
+def _meta_monitor_agendar(tentativa=0):
+    try:
+        if _coletor._SCHED is None:
+            if tentativa < 10:
+                threading.Timer(30, lambda: _meta_monitor_agendar(tentativa + 1)).start()
+            else:
+                _s = BackgroundScheduler(timezone="America/Sao_Paulo")
+                _s.add_job(lambda: _mmon.rodar("poll"), "cron", minute=7)
+                _s.start()
+            return
+        _coletor._SCHED.add_job(lambda: _mmon.rodar("poll"), "cron", minute=7)   # 24 h (excecao aprovada 28/11)
+        _coletor.registrar_extra("meta_monitor", _mmon.status)
+        print("[meta_monitor] ligado: de hora em hora, 24 h", flush=True)
+        _mmon.rodar("startup")
+    except Exception as e:
+        print("[meta_monitor] nao iniciou:", repr(e)[:120], flush=True)
+
+@app.on_event("startup")
+def _meta_monitor_start():
+    threading.Timer(70, _meta_monitor_agendar).start()
+
+@app.get("/meta_monitor")
+def meta_monitor(k: str = "", rodar: int = 0):
+    """Status do monitor do Meta; rodar=1 forca uma rodada. Protegido por chave."""
+    if not TINTIM_WEBHOOK_KEY or k != TINTIM_WEBHOOK_KEY:
+        raise HTTPException(status_code=401, detail="nao autorizado")
+    return _mmon.rodar("manual") if rodar else _mmon.status()
+
 @app.on_event("startup")
 def _cracha_auto_start():
     threading.Timer(40, _cracha_auto_agendar).start()

@@ -267,6 +267,12 @@ def _classifica_origem(msg, ct):
            "quais sao os procedimentos de pos", "quais s\u00e3o os procedimentos de p\u00f3s",
            "quero saber mais sobre o tratamento para flacidez"):   # 26/11: CAM 11 Flacidez = trafego (captacao)
         return "trafego_pago"
+    try:                                   # 28/11: frases pre-preenchidas lidas no Meta (monitor) tambem sao trafego
+        import meta_monitor as _mm
+        if _mm.eh_frase_de_anuncio(msg):
+            return "trafego_pago"
+    except Exception:
+        pass
     if has("da bio", "pagina bio", "p\u00e1gina bio", "link da bio", "vim da bio", "sua pagina bio", "sua p\u00e1gina bio"):
         return "organico_bio"
     if has("indica", "indicou", "indicaram", "fui indicad", "me indic"):

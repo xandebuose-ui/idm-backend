@@ -346,9 +346,28 @@ def consultar_cnpj(cnpj):
             pass
     return info
 
+# CNPJ -> nome como o Xandao conhece (pedido 29/11). Cresce tambem por fin_meta/apelidos_cnpj {cnpj: nome}
+APELIDOS_CNPJ = {
+    "09464032000112": "Riachuelo (financeira Midway)",
+    "45879000000141": "Sem Parar (financeira)",
+}
+
+def _apelidos_cnpj():
+    d = dict(APELIDOS_CNPJ)
+    try:
+        snap = _fw._get_db().collection(META).document("apelidos_cnpj").get()
+        if snap.exists:
+            d.update({_so_num(k): v for k, v in (snap.to_dict() or {}).items()})
+    except Exception:
+        pass
+    return d
+
 def _nome_empresa(info):
     if not info:
         return None
+    ap = _apelidos_cnpj().get(_so_num(info.get("cnpj")))
+    if ap:
+        return ap
     rz = (info.get("razao_social") or "").title()
     nf = (info.get("nome_fantasia") or "").strip()
     if nf and not " ".join(_norm(rz)).startswith(" ".join(_norm(nf))):
@@ -364,7 +383,7 @@ def _enriquecer_credor(doc, t):
         n = achados[0] if achados else ""
     if n:
         t["credor_cnpj"] = n
-        info = consultar_cnpj(n)
+        info = consultar_cnpj(n) or ({"cnpj": n} if n in _apelidos_cnpj() else None)
         if info:
             t["credor_empresa"] = _nome_empresa(info)
             t["credor_atividade"] = info.get("atividade")

@@ -588,6 +588,7 @@ def montar_resumo_emails(horas=24):
         cab = dict(_CONTAS_ORDEM).get(conta, "📧 *%s*" % conta)
         cats = por.get(conta) or {}
         blocos = []
+        n_ini = n + 1
         for cat, titulo in _GRUPOS:
             itens = cats.get(cat) or []
             if not itens:
@@ -607,9 +608,10 @@ def montar_resumo_emails(horas=24):
             blocos.append(s)
         if golpes.get(conta):
             blocos.append("_Golpes barrados:_ %d" % golpes[conta])
+        if n >= n_ini:   # lembrete no fim de cada conta, com numeros reais do bloco (pedido 29/11)
+            ex = "%d" % n_ini if n == n_ini else "%d %d" % (n_ini, n)
+            blocos.append("✂️ _Para remover, responda:_ *TIRAR %s*\n_Para desfazer:_ *VOLTAR %d*" % (ex, n_ini))
         partes.append(cab + "\n" + ("\n\n".join(blocos) if blocos else "Nada relevante."))
-    if n:
-        partes.append("✂️ Para cortar o que não interessa, responda *TIRAR* e os números (ex.: TIRAR 4 7). Desfazer: *VOLTAR 4*.")
     _ultimo_mapa[0] = mapa
     return "\n\n".join(partes)
 

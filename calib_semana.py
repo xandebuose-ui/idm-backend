@@ -262,10 +262,12 @@ def resgatar_audios(dias=31, pausa=0.8):
     corte = _utc() - dt.timedelta(days=dias)
     meses = sorted({corte.strftime("%Y-%m"), _utc().strftime("%Y-%m")})
     alvos = defaultdict(list)                        # cid -> [(ref, mid)]
-    for d in db.collection(os.environ.get("COLETOR_COLL_CONV", "escuta_conversas")).stream():
+    refs = [d.reference for d in db.collection(os.environ.get("COLETOR_COLL_CONV", "escuta_conversas")).select([]).stream()]
+    R["conversas_banco"] = len(refs)
+    for dref in refs:
         for mes in meses:
             try:
-                for m in d.reference.collection("msgs_" + mes).where("tipo", "in", list(_AUDIO)).stream():
+                for m in list(dref.collection("msgs_" + mes).where("tipo", "in", list(_AUDIO)).stream()):
                     x = m.to_dict() or {}
                     t = _c._parse(x.get("data"))
                     if not t or t < corte or (x.get("transcricao") or "").strip():

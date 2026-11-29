@@ -20,7 +20,7 @@ import calibracao as _c
 
 COLL_SUG = _c.COLL_SUG
 COLL_RES = "jarbas_calibracao"
-VERSAO = "v2"          # 28/11 21h: v1 da previa/lote saiu com tool_choice recusado -> refaz
+VERSAO = "v3"          # 28/11 21h: v1 da previa/lote saiu com tool_choice recusado -> refaz
 MODELO = os.environ.get("JARBAS_MODEL", "claude-sonnet-5-5")
 TETO_PREVIA_USD = float(os.environ.get("CALIB_TETO_PREVIA_USD", "5"))
 TETO_LOTE_USD = float(os.environ.get("CALIB_TETO_BACKFILL_USD", "15"))
@@ -599,7 +599,7 @@ def resumo(ini_d=None, fim_d=None, enviar=False, previa=False):
             payload = {"periodo": [ini_d.isoformat(), fim_d.isoformat()], "total_sugestoes": N["total"],
                        "classes": dict(N["classe"]), "grupos": N["grupos"], "erros_x_resultado": N["erros"][:8],
                        "situacao_hoje_dos_leads": dict(N["situacao"]), "casos": _casos(N["sugs"])}
-            msg = cli.messages.create(model=MODELO, max_tokens=3000, system=_SYS_Q,
+            msg = cli.messages.create(model=MODELO, max_tokens=8000, system=_SYS_Q,
                                       tools=[{"name": "resumo", "description": "Registra o resumo.", "input_schema": _SCH_Q}],
                                       tool_choice={"type": "auto"},
                                       messages=[{"role": "user", "content": json.dumps(payload, ensure_ascii=False, default=str)[:150000]
@@ -607,6 +607,10 @@ def resumo(ini_d=None, fim_d=None, enviar=False, previa=False):
             for b in msg.content:
                 if getattr(b, "type", None) == "tool_use":
                     Q = dict(b.input)
+            ST["resumo"]["diag"] = {"stop": getattr(msg, "stop_reason", None),
+                                    "blocos": [getattr(b, "type", None) for b in msg.content],
+                                    "tam_texto": sum(len(getattr(b, "text", "") or "") for b in msg.content),
+                                    "uso": {k: getattr(msg.usage, k, None) for k in ("input_tokens", "output_tokens")}}
             if not Q:
                 import jarbas as _jb
                 Q = _jb._parse_json("".join(getattr(b, "text", "") for b in msg.content))
@@ -627,6 +631,9 @@ def resumo(ini_d=None, fim_d=None, enviar=False, previa=False):
                "qualitativo": {k: v for k, v in Q.items() if k != "propostas"}, "propostas": props, "texto": texto}
         _db().collection(COLL_RES).document(ini_d.isoformat()).set(json.loads(json.dumps(doc, default=str)))
         ST["resumo"].update({"ultimo": _c._iso(), "erro": Q.get("erro"), "semana": ini_d.isoformat(), "n": N["total"]})
+        if enviar and previa and Q.get("erro"):
+            ST["resumo"]["envio"] = {"ok": False, "erro": "nao enviado: parte escrita falhou"}
+            enviar = False
         if enviar:
             import diario as _d
             oks = [_d.enviar(t) for t in partes(texto)]
@@ -653,7 +660,7 @@ def partes(texto, lim=3500):
 def formatar(ini_d, fim_d, N, Q, props, ant, previa):
     L = ["*IDM · Calibração do Jarbas · %s a %s*%s" % (ini_d.strftime("%d/%m"), fim_d.strftime("%d/%m"), " (PRÉVIA)" if previa else "")]
     if previa:
-        L.append("_Esta substitui a prévia das 20h23, que saiu incompleta. Sugestões recriadas pelo Jarbas para esta semana; o uso do termômetro só é medido desde 28/11._")
+        L.append("_Esta é a prévia completa (as das 20h23 e 21h16 saíram sem a parte escrita). Sugestões recriadas pelo Jarbas para esta semana; o uso do termômetro só é medido desde 28/11._")
     if Q.get("decisoes"):
         L += ["", "🎯 *DECISÕES DA SEMANA*"] + ["%d. %s" % (i + 1, d) for i, d in enumerate(Q["decisoes"][:3])]
     L += ["", "📊 *NÚMEROS*"]

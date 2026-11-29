@@ -1861,6 +1861,37 @@ def calibracao_enviar_semana(t: str = "", semana: str = "2026-11-23"):
     import calib_semana as _cs
     return _cs.enviar_semana(semana)
 
+_QM = {"rodando": False, "r": None}
+@app.get("/calibracao/quem_mandou")
+def calibracao_quem_mandou(t: str = "", novo: int = 0):
+    """29/11: nomes de quem mandou as mensagens da equipe nos casos de erro da semana (para o 'outra pessoa')."""
+    _tok_ok(t)
+    if novo:
+        _QM["r"] = None
+    if not _QM["rodando"] and _QM["r"] is None:
+        _QM["rodando"] = True
+        def _run():
+            try:
+                import datetime as _d, calib_semana as _cs, calib_analise as _ca, calibracao as _c
+                from collections import Counter as _C
+                N = _cs.numeros(_d.date(2026, 11, 23), _d.date(2026, 11, 29))
+                out, geral = {}, _C()
+                for k, cs in N["_casos_erro"].items():
+                    pass
+                # todos os casos (nao so exemplos): refaz por fone
+                for f, ms in N["_convs"].items():
+                    cnt = _C((m.get("remetente") or "?") for m in ms if m["de"] == "equipe" and m["_t"] > _d.datetime(2026, 10, 30, tzinfo=_d.timezone.utc))
+                    if N["_donos"].get(f) is None and cnt:
+                        out[(N["_leads"].get(f) or {}).get("nome") or f[-4:]] = dict(cnt.most_common(4))
+                    geral.update(cnt)
+                _QM["r"] = {"sem_dona": out, "geral": dict(geral.most_common(15))}
+            except Exception as e:
+                import traceback as _tb
+                _QM["r"] = {"erro": repr(e)[:200], "tb": _tb.format_exc()[-1200:]}
+            _QM["rodando"] = False
+        threading.Thread(target=_run, daemon=True).start()
+    return _QM
+
 @app.get("/calibracao/status")
 def calibracao_status():
     """27/11: estado da calibracao do Jarbas (so contagens, sem PII)."""

@@ -114,6 +114,33 @@ def _enviar(texto):
     ST["erro"] = "WhatsApp falhou: %s" % (r.get("erro") or "")[:120]
     return False
 
+# ----------------------------------------------------------------- lista de corte (TIRAR/VOLTAR do Xandao)
+def _dominio(de):
+    m = re.search(r"@([A-Za-z0-9.-]+)", de or "")
+    return (m.group(1).lower() if m else (de or "").lower().strip())[:80]
+
+def _filtros():
+    try:
+        return _fw._get_db().collection(META).document("filtros").get().to_dict() or {}
+    except Exception:
+        return {}
+
+def _cortado(de, assunto, f=None):
+    f = _filtros() if f is None else f
+    de_l, ass_l = (de or "").lower(), _norm_ass(assunto)
+    return any(x and x.lower() in de_l for x in f.get("remetentes") or []) or \
+        any(x and _norm_ass(x) in ass_l for x in f.get("assuntos") or [])
+
+def _norm_ass(a):
+    a = "".join(c for c in unicodedata.normalize("NFD", (a or "").lower()) if unicodedata.category(c) != "Mn")
+    a = re.sub(r"\d+", " ", a)
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z ]", " ", a)).strip()
+
+# remetentes que mandam coisa importante e lixo misturados: corte por assunto, nunca pelo remetente inteiro
+_MISTOS = ("enel", "vivo", "claro", "telefonica", "inter.co", "santander", "itau", "bradesco", "caixa", "bb.com",
+           "nubank", "c6bank", "stone", "asaas", "clinicaexperts", "serasa", "gov.br", "jus.br", "sabesp", "comgas",
+           "porto", "amil", "hapvida", "quintoandar", "localiza")
+
 # ----------------------------------------------------------------- entrada (Apps Script)
 @router.post("/webhook/financeiro")
 async def webhook_financeiro(request: Request, k: str = ""):
@@ -130,14 +157,8 @@ async def webhook_financeiro(request: Request, k: str = ""):
     # caindo na caixa da Dayane) nao e alerta: ignora (29/11, alarme falso)
     if re.search(r"(dmmasterclinic|dradayanemafra)@gmail\.com", (p.get("de") or "").lower()):
         return {"ok": True, "ignorado": "remetente interno"}
-    try:
-        f = (_fw._get_db().collection(META).document("filtros").get().to_dict() or {})
-        de_l, ass_l = (p.get("de") or "").lower(), (p.get("assunto") or "").lower()
-        if any(x and x.lower() in de_l for x in f.get("remetentes") or []) or \
-           any(x and x.lower() in ass_l for x in f.get("assuntos") or []):
-            return {"ok": True, "ignorado": "filtro do Xandao"}
-    except Exception:
-        pass
+    if _cortado(p.get("de"), p.get("assunto")):
+        return {"ok": True, "ignorado": "filtro do Xandao"}
     # Conta Kids do Inter e da filha da Dayane: pessoal, fora do monitor (pedido 29/11)
     if re.search(r"conta\s*kids", ((p.get("assunto") or "") + " " + (p.get("texto") or "")[:2000]).lower()):
         return {"ok": True, "ignorado": "conta kids"}
@@ -543,6 +564,7 @@ def montar_resumo_emails(horas=24):
     db = _fw._get_db()
     emails = [e.to_dict() for e in db.collection(COLL).where("processado_em", ">=", desde).limit(300).stream()]
     golpes, por = {}, {}
+    filtros = _filtros()
     for e in emails:
         t = e.get("triagem") or {}
         conta = (e.get("conta") or "outra").split("@")[0]
@@ -554,10 +576,13 @@ def montar_resumo_emails(horas=24):
         cat = t.get("categoria") or "outro"
         if cat == "interno":
             continue
+        if cat not in URGENTES and _cortado(e.get("de"), e.get("assunto"), filtros):
+            continue
         if t.get("urgencia") == "ignorar" and cat not in URGENTES:
             cat = "rotina"   # filtro frouxo (pedido 29/11): mostra, o Xandao diz o que tirar
         por.setdefault(conta, {}).setdefault(cat, []).append((e, t))
     partes = ["📬 *E-mails relevantes · %s (últimas %dh)*" % (hoje.strftime("%d/%m"), horas)]
+    mapa, n = {}, 0
     contas = [c for c, _ in _CONTAS_ORDEM] + [c for c in por if c not in dict(_CONTAS_ORDEM)]
     for conta in contas:
         cab = dict(_CONTAS_ORDEM).get(conta, "📧 *%s*" % conta)
@@ -569,18 +594,33 @@ def montar_resumo_emails(horas=24):
                 continue
             s = "_%s (%d):_" % (titulo, len(itens))
             for e, t in sorted(itens, key=lambda x: x[0].get("data") or "")[:10]:
+                n += 1
+                mapa[str(n)] = {"de": e.get("de") or "", "assunto": e.get("assunto") or "", "categoria": cat,
+                                "conta": conta, "resumo": (t.get("resumo") or "")[:120]}
                 if cat == "negativacao":
                     ev = {"inclusao": "🔴 incluída", "exclusao": "🟢 excluída", "consulta": "🟡 consulta"}.get(t.get("credito_evento"), "⚠️")
-                    s += "\n%s · %s%s" % (ev, _linha_credor(t), (" · " + t["titular"]) if t.get("titular") else "")
+                    s += "\n%d. %s · %s%s" % (n, ev, _linha_credor(t), (" · " + t["titular"]) if t.get("titular") else "")
                 else:
-                    s += "\n• %s" % (t.get("resumo") or e.get("assunto") or "")[:110]
+                    s += "\n%d. %s" % (n, (t.get("resumo") or e.get("assunto") or "")[:110])
             if len(itens) > 10:
                 s += "\n(+%d)" % (len(itens) - 10)
             blocos.append(s)
         if golpes.get(conta):
             blocos.append("_Golpes barrados:_ %d" % golpes[conta])
         partes.append(cab + "\n" + ("\n\n".join(blocos) if blocos else "Nada relevante."))
+    if n:
+        partes.append("✂️ Para cortar o que não interessa, responda *TIRAR* e os números (ex.: TIRAR 4 7). Desfazer: *VOLTAR 4*.")
+    _ultimo_mapa[0] = mapa
     return "\n\n".join(partes)
+
+_ultimo_mapa = [{}]
+
+def _gravar_mapa():
+    try:
+        _fw._get_db().collection(META).document("resumo_numeros").set(
+            {"itens": _ultimo_mapa[0], "em": dt.datetime.utcnow().isoformat() + "Z"})
+    except Exception as e:
+        ST["erro"] = "mapa: %r" % e
 
 def enviar_resumo():
     if not LIGADO:
@@ -588,6 +628,8 @@ def enviar_resumo():
     try:
         ok = _enviar(montar_resumo())
         ok2 = _enviar(montar_resumo_emails())
+        if ok2:
+            _gravar_mapa()
         ST["ultimo_resumo"] = {"em": _agora_sp().isoformat(timespec="minutes"), "ok": ok, "ok_emails": ok2}
         return {"ok": ok and ok2}
     except Exception as e:
@@ -615,6 +657,82 @@ def rota_processar(x_idm_secret: str = Header(default="")):
     if not _admin(x_idm_secret):
         raise HTTPException(status_code=401, detail="unauthorized")
     return processar_pendentes()
+
+# ----------------------------------------------------------------- TIRAR / VOLTAR pelo WhatsApp (29/11)
+_RX_CMD = re.compile(r"^\s*(tirar|tira|remover|remove|voltar|volta)\b[\s:]*([\d\s,;e]+)$", re.I)
+
+def _regra_para(item):
+    """Decide a regra de corte de um item: remetente inteiro ou so aquele tipo de assunto."""
+    dom = _dominio(item.get("de"))
+    misto = item.get("categoria") in ("conta_pagar", "recebimento", "banco", "orgao_publico") or \
+        any(x in dom for x in _MISTOS)
+    if misto or not dom:
+        a = _norm_ass(item.get("assunto"))
+        a = " ".join(a.split()[:6])
+        return ("assuntos", a, "e-mails com \"%s\" no assunto" % a)
+    return ("remetentes", dom, "e-mails de %s" % dom)
+
+def aplicar_comando(txt):
+    m = _RX_CMD.match(txt or "")
+    if not m:
+        return None
+    acao = "tirar" if m.group(1).lower().startswith(("tir", "rem")) else "voltar"
+    nums = re.findall(r"\d+", m.group(2))
+    db = _fw._get_db()
+    mapa_ref = db.collection(META).document("resumo_numeros")
+    mapa = (mapa_ref.get().to_dict() or {}).get("itens") or {}
+    f_ref = db.collection(META).document("filtros")
+    f = f_ref.get().to_dict() or {}
+    f.setdefault("remetentes", []); f.setdefault("assuntos", []); f.setdefault("regras", {})
+    linhas = []
+    for k in nums:
+        it = mapa.get(k)
+        if not it:
+            linhas.append("⚠️ %s: não achei esse número no último relatório" % k)
+            continue
+        if acao == "tirar":
+            if it.get("categoria") in URGENTES:
+                linhas.append("🔒 %s: alertas de negativação, jurídico e disputa não são cortados" % k)
+                continue
+            campo, valor, desc = _regra_para(it)
+            if valor and valor not in f[campo]:
+                f[campo].append(valor)
+            f["regras"][k] = {"campo": campo, "valor": valor, "em": dt.datetime.utcnow().isoformat() + "Z"}
+            linhas.append("✅ %s: não aparecem mais %s" % (k, desc))
+        else:
+            campo, valor, desc = _regra_para(it)
+            f["regras"].pop(k, None)
+            if valor in f.get(campo, []):
+                f[campo].remove(valor)
+                linhas.append("↩️ %s: %s voltam a aparecer" % (k, desc))
+            else:
+                linhas.append("⚠️ %s: não havia corte para desfazer" % k)
+    f_ref.set(f)
+    return "\n".join(linhas) if linhas else None
+
+def hook_tirar(ccs):
+    """Le TIRAR/VOLTAR do Xandao no canal do Diario. Convive com o SIM/NAO da calibracao (regex distintos)."""
+    try:
+        import diario as _d, motor_cruzamento as _cruz, calibracao as _c
+        alvo = _d._norm(_d.DIARIO_FONE)
+        if not any(_cruz._fone((c.get("contact") or {}).get("phone") or c.get("identifier")) == alvo for c in (ccs or [])):
+            return
+        est_ref = _fw._get_db().collection(META).document("whats_comandos")
+        est = est_ref.get().to_dict() or {}
+        desde = est.get("ultimo_lido")
+        if not desde:                      # primeira vez: comeca do agora, nao reprocessa historico
+            est_ref.set({"ultimo_lido": _c._iso()})
+            return
+        ms = [m for m in _c._msgs_fone(alvo, _c._parse(desde)) if m.get("de") == "lead" and _c._iso(m["_t"]) > desde]
+        if not ms:
+            return
+        est_ref.set({"ultimo_lido": _c._iso(ms[-1]["_t"])})
+        for m in ms:
+            r = aplicar_comando((m.get("texto") or "").strip())
+            if r:
+                _enviar("✂️ *Relatório de e-mails*\n" + r)
+    except Exception as e:
+        ST["erro"] = "tirar: %r" % e
 
 @router.post("/financeiro/testar")
 def rota_testar(id: str, x_idm_secret: str = Header(default="")):
@@ -662,6 +780,13 @@ def iniciar(sched):
     if not LIGADO:
         print("[financeiro] instalado e DESLIGADO (FIN_ON=0)", flush=True)
         return
+    try:
+        import coletor as _col
+        if hook_tirar not in _col.NOVIDADE_HOOKS:
+            _col.NOVIDADE_HOOKS.append(hook_tirar)
+        hook_tirar([{"identifier": __import__("diario").DIARIO_FONE}])   # marca o ponto de partida
+    except Exception as e:
+        print("[financeiro] hook tirar:", repr(e)[:100], flush=True)
     sched.add_job(lambda: processar_pendentes() if _agora_sp().hour >= 6 else None,
                   "interval", minutes=5, max_instances=1, coalesce=True)
     sched.add_job(enviar_resumo, "cron", hour=8, minute=0)

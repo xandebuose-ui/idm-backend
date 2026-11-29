@@ -130,6 +130,14 @@ async def webhook_financeiro(request: Request, k: str = ""):
     # caindo na caixa da Dayane) nao e alerta: ignora (29/11, alarme falso)
     if re.search(r"(dmmasterclinic|dradayanemafra)@gmail\.com", (p.get("de") or "").lower()):
         return {"ok": True, "ignorado": "remetente interno"}
+    try:
+        f = (_fw._get_db().collection(META).document("filtros").get().to_dict() or {})
+        de_l, ass_l = (p.get("de") or "").lower(), (p.get("assunto") or "").lower()
+        if any(x and x.lower() in de_l for x in f.get("remetentes") or []) or \
+           any(x and x.lower() in ass_l for x in f.get("assuntos") or []):
+            return {"ok": True, "ignorado": "filtro do Xandao"}
+    except Exception:
+        pass
     # Conta Kids do Inter e da filha da Dayane: pessoal, fora do monitor (pedido 29/11)
     if re.search(r"conta\s*kids", ((p.get("assunto") or "") + " " + (p.get("texto") or "")[:2000]).lower()):
         return {"ok": True, "ignorado": "conta kids"}
@@ -523,7 +531,7 @@ def montar_resumo():
 _GRUPOS = [("negativacao", "Negativações (Serasa, SPC, Boa Vista, Quod)"), ("juridico", "Jurídico"),
            ("disputa", "Disputas em andamento"), ("conta_pagar", "Contas e boletos"),
            ("recebimento", "Recebimentos"), ("banco", "Bancos"), ("orgao_publico", "Órgãos públicos"),
-           ("outro", "Acessos, sistemas e outros")]
+           ("outro", "Acessos, sistemas e outros"), ("rotina", "Rotina (me diga o que posso tirar)")]
 _CONTA_CURTA = {"dmmasterclinic": "DM", "dradayanemafra": "Dayane"}
 
 _CONTAS_ORDEM = [("dmmasterclinic", "📧 *dmmasterclinic@gmail.com*"), ("dradayanemafra", "📧 *dradayanemafra@gmail.com*")]
@@ -543,9 +551,12 @@ def montar_resumo_emails(horas=24):
             continue
         if t.get("categoria") == "propaganda" or t.get("legitimidade") == "propaganda":
             continue
-        if t.get("urgencia") == "ignorar" and t.get("categoria") not in URGENTES:
+        cat = t.get("categoria") or "outro"
+        if cat == "interno":
             continue
-        por.setdefault(conta, {}).setdefault(t.get("categoria") or "outro", []).append((e, t))
+        if t.get("urgencia") == "ignorar" and cat not in URGENTES:
+            cat = "rotina"   # filtro frouxo (pedido 29/11): mostra, o Xandao diz o que tirar
+        por.setdefault(conta, {}).setdefault(cat, []).append((e, t))
     partes = ["📬 *E-mails relevantes · %s (últimas %dh)*" % (hoje.strftime("%d/%m"), horas)]
     contas = [c for c, _ in _CONTAS_ORDEM] + [c for c in por if c not in dict(_CONTAS_ORDEM)]
     for conta in contas:

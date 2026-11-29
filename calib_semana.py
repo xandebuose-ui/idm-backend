@@ -561,16 +561,16 @@ def _casos(sug, n=8):
 
 _SCH_Q = {"type": "object", "properties": {
     "decisoes": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
-    "funcionou": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
-    "nao_funcionou": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
-    "vendedora_melhor": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
-    "falhas_jarbas": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
     "propostas": {"type": "array", "maxItems": 3, "items": {"type": "object", "properties": {
         "titulo": {"type": "string"}, "o_que_muda": {"type": "string"}, "antes": {"type": "string"},
         "depois": {"type": "string"}, "evidencia_n": {"type": "integer"}, "texto_para_cerebro": {"type": "string"}},
         "required": ["titulo", "o_que_muda", "antes", "depois", "evidencia_n", "texto_para_cerebro"]}},
-    "pauta": {"type": "object", "properties": {"julia": {"type": "string"}, "isadora": {"type": "string"}}}},
-    "required": ["decisoes", "funcionou", "nao_funcionou", "propostas", "pauta"]}
+    "pauta": {"type": "object", "properties": {"julia": {"type": "string"}, "isadora": {"type": "string"}}},
+    "funcionou": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+    "nao_funcionou": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+    "vendedora_melhor": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+    "falhas_jarbas": {"type": "array", "items": {"type": "string"}, "maxItems": 3}},
+    "required": ["decisoes", "propostas", "pauta", "funcionou", "nao_funcionou"]}
 
 _SYS_Q = ("Voce e o analista comercial do Instituto Dayane Mafra (clinica de pos-operatorio e estetica em Barueri). "
           "Recebe numeros da semana e casos reais de conversas de WhatsApp (lead x vendedora x sugestao do Jarbas, o copiloto de IA). "
@@ -581,6 +581,7 @@ _SYS_Q = ("Voce e o analista comercial do Instituto Dayane Mafra (clinica de pos
           "(padroes, com o nome da lead como exemplo); casos em que a vendedora foi melhor que o Jarbas; falhas do Jarbas; "
           "ate 3 PROPOSTAS de ajuste no cerebro do Jarbas, cada uma com antes/depois e um texto curto pronto para entrar no cerebro; "
           "e a pauta do alinhamento com 1 caso real por vendedora. Seja especifico, curto e direto, em portugues do Brasil. "
+          "Cada item em no maximo 2 frases. Pense pouco e escreva logo a ferramenta. "
           "NUNCA use travessao. Nao invente numeros: use so os que recebeu. Se a amostra for pequena, diga que e sinal fraco.")
 
 def resumo(ini_d=None, fim_d=None, enviar=False, previa=False):
@@ -599,7 +600,7 @@ def resumo(ini_d=None, fim_d=None, enviar=False, previa=False):
             payload = {"periodo": [ini_d.isoformat(), fim_d.isoformat()], "total_sugestoes": N["total"],
                        "classes": dict(N["classe"]), "grupos": N["grupos"], "erros_x_resultado": N["erros"][:8],
                        "situacao_hoje_dos_leads": dict(N["situacao"]), "casos": _casos(N["sugs"])}
-            msg = cli.messages.create(model=MODELO, max_tokens=8000, system=_SYS_Q,
+            msg = cli.messages.create(model=MODELO, max_tokens=20000, system=_SYS_Q,
                                       tools=[{"name": "resumo", "description": "Registra o resumo.", "input_schema": _SCH_Q}],
                                       tool_choice={"type": "auto"},
                                       messages=[{"role": "user", "content": json.dumps(payload, ensure_ascii=False, default=str)[:150000]

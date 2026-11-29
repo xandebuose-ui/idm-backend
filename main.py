@@ -1701,6 +1701,15 @@ def calibracao_previa_status():
         out["resumos_erro"] = repr(e)[:100]
     return out
 
+@app.get("/calibracao/teste_rotas_ce")
+def calibracao_teste_rotas_ce():
+    """28/11: testa baixar midia e transcrever pelo proprio CE (1 audio recente + 1 antigo). So status/tamanhos."""
+    import time as _tm, calib_semana as _cals
+    if _tm.time() - _SONDA["t"] < 180:
+        return _cals.ST.get("teste_rotas_ce") or {"aguarde": True}
+    _SONDA["t"] = _tm.time()
+    return _cals.teste_rotas_ce()
+
 @app.get("/calibracao/status")
 def calibracao_status():
     """27/11: estado da calibracao do Jarbas (so contagens, sem PII)."""

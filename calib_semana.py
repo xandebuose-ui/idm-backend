@@ -201,6 +201,56 @@ def sonda_audio(n=2):
     ST["sonda_audio"] = {"em": _c._iso(), "r": out}
     return ST["sonda_audio"]
 
+def _cc_post(path, body=None):
+    import urllib.request, urllib.error, motor_cruzamento as _cruz
+    tok = _fw.get_token()
+    req = urllib.request.Request(_cruz.CLINI + path, data=json.dumps(body or {}).encode(), method="POST",
+                                 headers={"Authorization": "Bearer " + (tok or ""), "Content-Type": "application/json",
+                                          "Accept": "application/json", "User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=90) as r:
+            return r.status, json.loads(r.read().decode("utf-8", "ignore") or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode("utf-8", "ignore") or "{}")
+        except Exception:
+            return e.code, {}
+    except Exception as e:
+        return repr(e)[:60], {}
+
+def teste_rotas_ce(transcrever=True):
+    """28/11: testa message/download-image (baixa a midia para o storage do CE) e message/transcribe. So status e tamanhos."""
+    import urllib.request, urllib.parse as _up
+    out = []
+    for a in _audios_no_banco(1, 1):
+        it, err = _achar_item(a["cid"], a["mid"])
+        t = _c._parse(a.get("data"))
+        r = {"idade_dias": round((_utc() - t).total_seconds() / 86400.0, 1) if t else None, "erro_item": err}
+        pid = (it or {}).get("providerMessageId")
+        r["tem_provider_id"] = bool(pid)
+        if pid:
+            st, js = _cc_post("/message/download-image/" + _up.quote(str(pid), safe=""))
+            fd = (js or {}).get("fileData") if isinstance(js, dict) else None
+            r["download"] = {"status": st, "tem_fileData": bool(fd), "host": _up.urlparse(fd).netloc if fd else None,
+                             "chaves": sorted(js.keys())[:25] if isinstance(js, dict) else None,
+                             "msg_erro": (js or {}).get("message") if isinstance(js, dict) else None}
+            if fd:
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(fd, headers={"User-Agent": "Mozilla/5.0"}), timeout=40) as resp:
+                        r["arquivo"] = {"status": resp.status, "ctype": resp.headers.get("Content-Type"), "bytes": len(resp.read())}
+                except Exception as e:
+                    r["arquivo"] = {"erro": repr(e)[:80]}
+            if transcrever and (r["idade_dias"] or 99) < 25:
+                st2, js2 = _cc_post("/message/transcribe", {"messageProviderId": pid})
+                txt = ""
+                if isinstance(js2, dict):
+                    txt = js2.get("audioTextContent") or js2.get("transcription") or js2.get("text") or ""
+                r["transcribe"] = {"status": st2, "tam_texto": len(txt or ""), "chaves": sorted(js2.keys())[:25] if isinstance(js2, dict) else None,
+                                   "msg_erro": js2.get("message") if isinstance(js2, dict) else None}
+        out.append(r)
+    ST["teste_rotas_ce"] = {"em": _c._iso(), "r": out}
+    return ST["teste_rotas_ce"]
+
 def teste_audio():
     out = []
     for a in _audios_no_banco():

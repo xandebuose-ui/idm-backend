@@ -251,14 +251,14 @@ def teste_rotas_ce(transcrever=True):
     ST["teste_rotas_ce"] = {"em": _c._iso(), "r": out}
     return ST["teste_rotas_ce"]
 
-def resgatar_audios(dias=31, pausa=0.8):
+def resgatar_audios(dias=30, pausa=0.8):
     """28/11 (aprovado pelo Xandao): transcreve pelo CE (message/transcribe) todos os audios dos ultimos `dias`
     que ainda estao sem transcricao no banco. Grava o texto em `transcricao` da propria mensagem. Arquivo nunca e guardado.
     Para sozinho se o CE recusar (credito/permissao) ou se houver 8 erros seguidos. Idempotente."""
     import coletor as _col
     db = _db()
     R = ST.setdefault("resgate_audio", {})
-    R.update({"versao": 2, "estado": "levantando", "inicio": _c._iso(), "feitos": 0, "erros": 0, "expirados": 0, "pulados": 0, "alvos": 0})
+    R.update({"versao": 3, "estado": "levantando", "inicio": _c._iso(), "feitos": 0, "erros": 0, "expirados": 0, "pulados": 0, "alvos": 0})
     corte = _utc() - dt.timedelta(days=dias)
     meses = sorted({corte.strftime("%Y-%m"), _utc().strftime("%Y-%m")})
     alvos = defaultdict(list)                        # cid -> [(ref, mid)]
@@ -302,12 +302,13 @@ def resgatar_audios(dias=31, pausa=0.8):
                 if st0 == 410:
                     R["expirados"] += 1; seguidos = 0; time.sleep(pausa); continue
                 if st0 not in (200, 201):
-                    R["erros"] += 1; seguidos += 1
-                    R["ultimo_erro"] = {"etapa": "download", "status": st0, "msg": (js0 or {}).get("message") if isinstance(js0, dict) else None}
-                    if st0 in (401, 402, 403) or seguidos >= 8:
+                    msg0 = (js0 or {}).get("message") if isinstance(js0, dict) else None
+                    R["ultimo_erro"] = {"etapa": "download", "status": st0, "msg": msg0}
+                    if st0 in (401, 402, 403):
                         R["estado"] = "parado"; R["motivo"] = "CE recusou o download (%s)" % st0
                         _salvar_resgate(R); return dict(R)
-                    continue
+                    R.setdefault("download_falhou", Counter())[str(msg0)[:40]] += 1
+                    # 'Invalid URL': a midia pode ja estar no storage do CE; tenta transcrever direto
             st, js = _cc_post("/message/transcribe", {"messageProviderId": it["providerMessageId"]})
             txt = (js or {}).get("audioTextContent") if isinstance(js, dict) else None
             if st in (200, 201) and txt:
@@ -318,7 +319,7 @@ def resgatar_audios(dias=31, pausa=0.8):
             else:
                 R["erros"] += 1; seguidos += 1
                 R["ultimo_erro"] = {"status": st, "msg": ((js or {}).get("message") if isinstance(js, dict) else None)}
-                if st in (401, 402, 403) or seguidos >= 8:
+                if st in (401, 402, 403) or seguidos >= 25:
                     R["estado"] = "parado"; R["motivo"] = "CE recusou (%s)" % st
                     _salvar_resgate(R); return dict(R)
             if (R["feitos"] + R["erros"]) % 20 == 0:
@@ -330,14 +331,14 @@ def resgatar_audios(dias=31, pausa=0.8):
 
 def _salvar_resgate(R):
     try:
-        _db().collection(_c.COLL_EST).document("resgate_audio").set(dict(R, atualizado=_c._iso()), merge=True)
+        _db().collection(_c.COLL_EST).document("resgate_audio").set(json.loads(json.dumps(dict(R, atualizado=_c._iso()), default=str)), merge=True)
     except Exception:
         pass
 
 def _resgate_job():
     try:
         d = _db().collection(_c.COLL_EST).document("resgate_audio").get().to_dict() or {}
-        if d.get("estado") in ("concluido", "parado") and d.get("versao") == 2:
+        if d.get("estado") in ("concluido", "parado") and d.get("versao") == 3:
             ST["resgate_audio"] = d; return
         time.sleep(20)
         resgatar_audios()

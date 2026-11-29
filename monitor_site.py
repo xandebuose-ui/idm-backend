@@ -19,7 +19,7 @@ import firebase_writer as _fw
 
 SHEET_ID = os.environ.get("SITE_SHEET_ID", "17LheIAIz3MktYKznfhm6GHgeqpvk4Zqvq140a0QJsPA")
 URL = "https://docs.google.com/spreadsheets/d/%s/export?format=csv" % SHEET_ID
-LIGADO = os.environ.get("MONITOR_SITE_ON", "1") == "1"
+LIGADO = os.environ.get("MONITOR_SITE_ON", "0") == "1"   # 29/11: PAUSADO a pedido do Xandao ate resolver com o marketing (planilha parece ser da LP da mentoria)
 COLL, META = "escuta_site_leads", "escuta_site_meta"
 REGUA = dt.timedelta(minutes=5)
 FRASE = "vim pelo site"

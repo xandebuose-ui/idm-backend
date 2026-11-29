@@ -18,22 +18,59 @@ _FECHOU = ("comprovante", "dados para a entrada", "dados para entrada", "chave p
 _INI_HIST = dt.datetime(2025, 1, 1, tzinfo=dt.timezone.utc)
 
 DECISAO = {
-    "sem_retomada": ("Lead quente que parou de responder",
-                     "nova tentativa no mesmo dia e, no dia seguinte, ligação e áudio. Mensagem longa não conta como retomada."),
-    "cobertura": ("Folga de uma vendedora",
-                  "a outra assume no dia os leads quentes dela."),
-    "sem_convite": ("Lead que respondeu à qualificação",
-                    "convite para a Avaliação com 2 horários na mesma mensagem."),
+    "sem_proximo_passo": ("Lead pronta para decidir ficou sem convite",
+                          "não receberam o convite para a Avaliação com 2 horários",
+                          "quando a lead chegar ao ponto de decisão, propor a Avaliação com 2 horários na mesma mensagem "
+                          "(ou o fechamento, se houver condição com prazo real)."),
+    "retomada_fraca": ("Lead esfriou no ponto de decisão e a retomada foi fraca",
+                       "esfriaram e a retomada veio sem horários, sem ligação e sem áudio",
+                       "retomar no mesmo dia e, no dia seguinte, ligar ou mandar áudio, já com 2 horários."),
 }
-ERRO_TXT = {"sem_retomada": "Lead esfriou e ficou sem retomada", "cobertura": "Lead quente sem ninguém na folga da vendedora",
-            "sem_convite": "Lead respondeu e não recebeu convite com 2 horários"}
+ERRO_TXT = {"sem_proximo_passo": "Pronta para decidir e sem convite com 2 horários",
+            "retomada_fraca": "Esfriou no ponto de decisão e a retomada foi fraca"}
 
+_SCH_J = {"type": "object", "properties": {
+    "chegou_ponto_decisao": {"type": "boolean"},
+    "ponto_quando": {"type": "string", "description": "dia e horario da conversa em que a lead chegou ao ponto"},
+    "ponto_frase_lead": {"type": "string", "description": "a frase da lead que mostra o ponto (curta)"},
+    "propos_proximo_passo": {"type": "boolean"},
+    "esfriou_depois": {"type": "boolean"},
+    "retomada": {"type": "string", "enum": ["nao_se_aplica", "boa", "fraca", "nenhuma"]},
+    "erro": {"type": "string", "enum": ["nenhum", "sem_proximo_passo", "retomada_fraca"]},
+    "erro_na_semana": {"type": "boolean", "description": "o momento da falha aconteceu dentro do periodo informado"},
+    "o_que_aconteceu": {"type": "string"}},
+    "required": ["chegou_ponto_decisao", "propos_proximo_passo", "esfriou_depois", "retomada", "erro", "erro_na_semana", "o_que_aconteceu"]}
 
-_DIA = ("seg", "ter", "qua", "qui", "sex", "sáb", "dom")
+_SYS_J = ("Voce e um gerente comercial experiente do Instituto Dayane Mafra (pos-operatorio e estetica, Barueri). "
+          "Leia a conversa de WhatsApp INTEIRA, do comeco ao fim, e julgue como um vendedor julgaria. "
+          "PONTO DE DECISAO: a lead ja foi aquecida e qualificada e mostra que esta decidindo: perguntou valor, forma de "
+          "pagamento ou parcelamento; disse que gostou, que quer fazer ou que e isso que procura; perguntou de agenda ou "
+          "disponibilidade; ou reagiu bem a uma condicao/oferta. Lead em qualificacao ou aquecimento NAO esta no ponto, "
+          "mesmo que tenha respondido varias perguntas. "
+          "ERROS (so existem se a lead chegou ao ponto): 'sem_proximo_passo' = depois do ponto, a vendedora nao propos o "
+          "proximo passo (Avaliacao presencial ou online com 2 horarios, ou fechamento quando ha condicao com prazo real). "
+          "'retomada_fraca' = depois do ponto a lead esfriou e a retomada nao veio no mesmo dia, ou no dia seguinte veio sem "
+          "ligacao, sem audio e sem horarios (mensagem longa nao conta). Ligacoes nao aparecem na conversa: se houver sinal "
+          "de ligacao (ex.: 'te liguei', 'tentei te ligar'), conte como ligacao. Se as duas falhas existirem, escolha a que "
+          "fez a negociacao travar. Dar preco quando a lead pede e correto. Agendou, comprou ou fechou = 'nenhum'. "
+          "'o_que_aconteceu': no maximo 2 frases simples, contando a negociacao como ela foi e onde travou, com dia da semana "
+          "e horario da conversa. Nunca invente. Portugues do Brasil, sem travessao. Responda usando a ferramenta 'julgamento'.")
 
-def quando(t):
-    x = _c._sp(t)
-    return "%s %s" % (_DIA[x.weekday()], x.strftime("%d/%m %H:%M"))
+def julgar(cli, modelo, nome, conversa, ini_d, fim_d):
+    import json as _json
+    msg = cli.messages.create(model=modelo, max_tokens=6000, system=_SYS_J,
+                              tools=[{"name": "julgamento", "description": "Registra o julgamento.", "input_schema": _SCH_J}],
+                              tool_choice={"type": "auto"},
+                              messages=[{"role": "user", "content": "Periodo analisado: %s a %s.\nLead: %s\n\nCONVERSA COMPLETA:\n%s"
+                                         % (ini_d.strftime("%d/%m"), fim_d.strftime("%d/%m"), nome, conversa)}])
+    out = {}
+    for b_ in msg.content:
+        if getattr(b_, "type", None) == "tool_use":
+            out = dict(b_.input)
+    if not out:
+        import jarbas as _jb
+        out = _jb._parse_json("".join(getattr(b_, "text", "") or "" for b_ in msg.content)) or {}
+    return out, getattr(msg, "usage", None)
 
 def _d(t):
     return _c._sp(t).date()
@@ -143,9 +180,22 @@ def conversa_txt(ms, lim=14000):
         s = "[início da conversa omitido por tamanho]\n" + s[-lim:]
     return s
 
-def erros_semana(fones, leads, sit_de, ini_d, fim_d, agora, valor_de):
-    """Le a conversa inteira de cada lead e devolve (erros agregados, casos por erro, convs, donos)."""
-    convs, donos, diag = {}, {}, {}
+def candidato(ms, rank, ini_d, fim_d):
+    """Pre-filtro barato: lead com conversa de verdade (3+ mensagens), ainda sem agendar/comprar, ativa no periodo."""
+    if rank >= 3:
+        return False
+    lead = [m for m in ms if m["de"] == "lead"]
+    if len(lead) < 3:
+        return False
+    return any(ini_d <= _d(m["_t"]) <= fim_d for m in ms)
+
+def dono_crm(lead_doc):
+    return _c._vkey((lead_doc.get("crm") or {}).get("vendedor") or (lead_doc.get("conduta") or {}).get("atendente"))
+
+def erros_semana(fones, leads, sit_de, ini_d, fim_d, agora, valor_de, cli=None, modelo=None, custo=None):
+    """Le a conversa inteira de cada candidato e pede o julgamento de um gerente comercial (IA). So conta o confirmado."""
+    from concurrent.futures import ThreadPoolExecutor
+    convs, donos, cands = {}, {}, []
     for f in fones:
         if f not in leads:
             continue
@@ -153,43 +203,40 @@ def erros_semana(fones, leads, sit_de, ini_d, fim_d, agora, valor_de):
         if not ms:
             continue
         convs[f] = ms
-        donos[f] = dono(ms, agora)
-        sit, est = sit_de(f)
-        diag[f] = diagnostico(ms, _c._rank(est), ini_d, fim_d, agora)
-    aplicar_cobertura(diag, donos, atividade(convs))
-    E = {}
-    casos = defaultdict(list)
-    for f, dg in diag.items():
-        for k, det in dg.items():
-            e = E.setdefault(k, {"k": k, "txt": ERRO_TXT[k], "leads": 0, "perdidos": 0, "valor": 0, "por_v": Counter()})
-            e["leads"] += 1
-            resp = det.get("presente") if k == "cobertura" else donos.get(f)
-            e["por_v"][resp or "outro"] += 1
-            if sit_de(f)[0] == "perdido":
-                e["perdidos"] += 1
-                e["valor"] += valor_de(f)
-            ult = max(m["_t"] for m in convs[f])
-            casos[k].append({"fone": f, "nome": (leads.get(f) or {}).get("nome") or "lead sem nome",
-                             "vendedora": donos.get(f), "responsavel": resp, "fatos": det, "ult": ult})
+        donos[f] = dono_crm(leads[f]) or dono(ms, agora)
+        if candidato(ms, _c._rank(sit_de(f)[1]), ini_d, fim_d):
+            cands.append(f)
+    jul = {}
+    def _um(f):
+        try:
+            return f, julgar(cli, modelo, (leads.get(f) or {}).get("nome") or "lead", conversa_txt(convs[f], 20000), ini_d, fim_d)
+        except Exception as e:
+            return f, ({"_erro": repr(e)[:120]}, None)
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for f, (j, u) in ex.map(_um, cands):
+            jul[f] = j
+            if custo is not None and u is not None:
+                custo.append(u)
+    E, casos = {}, defaultdict(list)
+    den = sum(1 for j in jul.values() if j.get("chegou_ponto_decisao"))
+    for f, j in jul.items():
+        k = j.get("erro")
+        if not j.get("chegou_ponto_decisao") or k not in DECISAO or not j.get("erro_na_semana"):
+            continue
+        e = E.setdefault(k, {"k": k, "txt": ERRO_TXT[k], "leads": 0, "perdidos": 0, "valor": 0, "por_v": Counter(), "den": den})
+        e["leads"] += 1
+        e["por_v"][donos.get(f) or "sem_dona"] += 1
+        if sit_de(f)[0] == "perdido":
+            e["perdidos"] += 1
+            e["valor"] += valor_de(f)
+        casos[k].append({"fone": f, "nome": (leads.get(f) or {}).get("nome") or "lead sem nome", "vendedora": donos.get(f),
+                         "responsavel": donos.get(f), "fatos": {kk: j.get(kk) for kk in ("ponto_quando", "ponto_frase_lead", "retomada")},
+                         "o_que_aconteceu": j.get("o_que_aconteceu"), "ult": max(m["_t"] for m in convs[f])})
     for k in casos:
         casos[k].sort(key=lambda c: c["ult"], reverse=True)
     erros = sorted(({**e, "por_v": dict(e["por_v"])} for e in E.values()), key=lambda x: -x["leads"])
-    return erros, casos, convs, donos
+    resumo_j = {"candidatos": len(cands), "chegaram_ao_ponto": den, "falhas_julgamento": sum(1 for j in jul.values() if j.get("_erro"))}
+    return erros, casos, convs, donos, resumo_j
 
-def exemplos(casos, por_erro=2):
-    """Ate 2 exemplos por erro, de vendedoras diferentes quando possivel."""
-    out = {}
-    for k, cs in casos.items():
-        esc, vs = [], set()
-        for c in cs:
-            if len(esc) >= por_erro:
-                break
-            if c["responsavel"] not in vs:
-                esc.append(c); vs.add(c["responsavel"])
-        for c in cs:
-            if len(esc) >= por_erro:
-                break
-            if c not in esc:
-                esc.append(c)
-        out[k] = esc
-    return out
+def exemplos(casos, por_erro=1):
+    return {k: cs[:por_erro] for k, cs in casos.items()}

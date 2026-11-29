@@ -924,8 +924,14 @@ def numeros(ini_d, fim_d):
         if f not in sit_cache:
             sit_cache[f] = _situacao_hoje(f)
         return sit_cache[f]
-    erros, casos, convs, donos = _ca.erros_semana(fones, leads, _sit, ini_d, fim_d, _utc(), lambda f: _valor_orc_aberto(db, f))
+    import anthropic
+    _cli = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=2, timeout=180)
+    _us = []
+    erros, casos, convs, donos, rj = _ca.erros_semana(fones, leads, _sit, ini_d, fim_d, _utc(), lambda f: _valor_orc_aberto(db, f),
+                                                      cli=_cli, modelo=MODELO, custo=_us)
     N["erros"] = erros
+    N["julgamento"] = rj
+    N["custo_julgamento_usd"] = round(sum(_custo(u) for u in _us), 2)
     N["_casos_erro"] = _ca.exemplos(casos)
     N["_convs"] = convs
     N["_donos"] = donos
@@ -941,7 +947,7 @@ def numeros(ini_d, fim_d):
                 if not (m.get("transcricao") or "").strip():
                     sem_tr += 1
     N["audios"] = {"total": tot_au, "sem_transcricao": sem_tr}
-    N["custo_semana_usd"] = round(sum(float(s.get("custo_usd") or 0) for s in sug), 2)
+    N["custo_semana_usd"] = round(sum(float(s.get("custo_usd") or 0) for s in sug) + N.get("custo_julgamento_usd", 0), 2)
     N["sugs"] = sug
     return N
 
@@ -1000,7 +1006,7 @@ def _montar_casos(N):
             c["id"] = "E%d" % (len(casos) + 1)
             usados.add(c["fone"])
             casos.append({"id": c["id"], "tipo": "erro: " + _ca.ERRO_TXT[k], "lead": c["nome"], "vendedora": nv(c["vendedora"]),
-                          "fatos_medidos": c["fatos"], "conversa_completa": _ca.conversa_txt(convs[c["fone"]])})
+                          "julgamento": c.get("o_que_aconteceu"), "conversa_completa": _ca.conversa_txt(convs[c["fone"]])})
     med = [s for s in N["sugs"] if s.get("resultado") and s.get("resposta_texto") and s.get("fone") in convs]
     grupos = (("vendedora escreveu diferente do Jarbas e a lead respondeu",
                [s for s in med if s.get("classe") == "diferente" and s["resultado"].get("respondeu")], 4),
@@ -1044,18 +1050,25 @@ def _fatos_txt(k, f):
 
 def decisoes(N, Q):
     import calib_analise as _ca
-    narr = {c.get("id"): c.get("o_que_aconteceu") for c in (Q.get("casos") or []) if isinstance(c, dict)}
     out = []
-    for e in N["erros"][:3]:
+    for i, e in enumerate(N["erros"][:3]):
         k = e["k"]
-        tit, acao = _ca.DECISAO[k]
-        pv = " · ".join("%s %d" % (_c.NOME_V.get(v, "outra pessoa"), n) for v, n in sorted(e["por_v"].items(), key=lambda x: -x[1]))
-        L = ["*%s:* %s" % (tit, acao), "Nesta semana: %d %s (%s)%s." % (
-            e["leads"], "lead" if e["leads"] == 1 else "leads", pv,
-            ("; %d %s no CE%s" % (e["perdidos"], "perdida" if e["perdidos"] == 1 else "perdidas", (", " + _r(e["valor"]) + " em orçamentos") if e["valor"] else "")) if e["perdidos"] else "")]
-        for c in (N["_casos_erro"].get(k) or [])[:2]:
-            quem = _c.NOME_V.get(c["responsavel"], "Equipe")
-            L.append("Ex.: *%s* (%s): %s" % (c["nome"], quem, narr.get(c.get("id")) or _fatos_txt(k, c["fatos"])))
+        tit, frase, acao = _ca.DECISAO[k]
+        pv = " · ".join("%s %d" % (_c.NOME_V.get(v, "sem responsável no CRM"), n) for v, n in sorted(e["por_v"].items(), key=lambda x: -x[1]))
+        if e["perdidos"]:
+            res = "%d %s perdida%s no CE%s." % (e["perdidos"], "dessas leads já está" if e["perdidos"] == 1 else "dessas leads já estão",
+                                                 "" if e["perdidos"] == 1 else "s",
+                                                 (". Os orçamentos delas somam " + _r(e["valor"])) if e["valor"] else "")
+        else:
+            res = "nenhuma está perdida no CE ainda; dá para recuperar."
+        L = ["*%d. %s*" % (i + 1, tit),
+             "*O que aconteceu:* %d das %d leads que chegaram ao ponto de decisão nesta semana %s." % (e["leads"], e.get("den") or e["leads"], frase),
+             "*Quem atendeu:* %s." % pv,
+             "*Resultado até agora:* %s" % res,
+             "*Decisão:* %s" % acao,
+             "*Quem acompanha:* você, no alinhamento das 10h30."]
+        for c_ in (N["_casos_erro"].get(k) or [])[:1]:
+            L.append("*Caso real:* %s (%s): %s" % (c_["nome"], _c.NOME_V.get(c_["responsavel"], "sem responsável"), c_.get("o_que_aconteceu") or ""))
         out.append("\n".join(L))
     return out
 
@@ -1148,11 +1161,14 @@ def formatar(ini_d, fim_d, N, Q, props, ant, previa):
     dec = N.get("decisoes_txt") or []
     if dec:
         L += ["", "🎯 *DECISÕES DA SEMANA*"]
-        for i, d in enumerate(dec):
-            L += ["", "%d. %s" % (i + 1, d)]
+        for d in dec:
+            L += ["", d]
     else:
-        L += ["", "🎯 Nenhum erro de processo medido nesta semana."]
+        L += ["", "🎯 Nenhuma falha confirmada nesta semana entre as leads que chegaram ao ponto de decisão."]
     L += ["", "📊 *NÚMEROS*"]
+    jg = N.get("julgamento") or {}
+    if jg:
+        L.append("• Conversas lidas por inteiro: %d · chegaram ao ponto de decisão: %d" % (jg.get("candidatos", 0), jg.get("chegaram_ao_ponto", 0)))
     a_tot = ant.get("total")
     L.append("• Momentos em que a lead esperava resposta: %d%s" % (N["total"], _seta(N["total"], a_tot)))
     for v, P in sorted(N["por_v"].items()):
@@ -1319,7 +1335,7 @@ def aplicar_regra(texto, titulo, quem="Xandao (29/11, no chat)"):
 
 def _refazer_v4_job():
     """29/11: aplica as correcoes do Xandao e refaz o resumo da semana 23/11 SEM enviar. Ele valida no chat antes."""
-    ref = _db().collection(_c.COLL_EST).document("refazer_v4_29nov")
+    ref = _db().collection(_c.COLL_EST).document("refazer_v5_29nov")
     if (ref.get().to_dict() or {}).get("fim"):
         return
     ref.set({"inicio": _c._iso(), "tentativa": _c._iso()}, merge=True)   # retoma sozinho se o Render reiniciar no meio

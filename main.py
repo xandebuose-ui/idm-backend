@@ -1851,7 +1851,7 @@ def calibracao_semana_texto(t: str = "", semana: str = "2026-11-23"):
     db = _fw._get_db()
     doc = db.collection("jarbas_calibracao").document(semana).get().to_dict() or {}
     props = doc.get("propostas") or []
-    est = db.collection("calib_estado").document("refazer_v4_29nov").get().to_dict() or {}
+    est = db.collection("calib_estado").document("refazer_v5_29nov").get().to_dict() or {}
     return {"job": est, "texto": doc.get("texto"), "propostas": [_cs.texto_proposta(semana, props, i) for i in range(len(props))],
             "erros": (doc.get("numeros") or {}).get("erros")}
 

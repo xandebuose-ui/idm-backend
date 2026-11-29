@@ -1748,8 +1748,22 @@ def calibracao_diag_audio():
     _SONDA["t"] = _tm.time()
     return _cals.diag_audio_invalido()
 
+_APQ = {"rodando": False, "r": None}
 @app.get("/calibracao/audios_por_quem")
 def calibracao_audios_por_quem(dias: int = 30):
+    """Calcula em segundo plano (demora) e devolve o ultimo resultado."""
+    if not _APQ["rodando"] and _APQ["r"] is None:
+        _APQ["rodando"] = True
+        def _run():
+            try:
+                _APQ["r"] = _audios_por_quem(dias)
+            except Exception as e:
+                _APQ["r"] = {"erro": repr(e)[:120]}
+            _APQ["rodando"] = False
+        threading.Thread(target=_run, daemon=True).start()
+    return _APQ
+
+def _audios_por_quem(dias=30):
     """29/11: audios dos ultimos N dias por quem mandou (lead/equipe) x tem transcricao. So contagens."""
     import datetime as _d
     from collections import Counter as _C

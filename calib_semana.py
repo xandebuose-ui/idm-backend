@@ -258,7 +258,7 @@ def resgatar_audios(dias=31, pausa=0.8):
     import coletor as _col
     db = _db()
     R = ST.setdefault("resgate_audio", {})
-    R.update({"estado": "levantando", "inicio": _c._iso(), "feitos": 0, "erros": 0, "expirados": 0, "pulados": 0, "alvos": 0})
+    R.update({"versao": 2, "estado": "levantando", "inicio": _c._iso(), "feitos": 0, "erros": 0, "expirados": 0, "pulados": 0, "alvos": 0})
     corte = _utc() - dt.timedelta(days=dias)
     meses = sorted({corte.strftime("%Y-%m"), _utc().strftime("%Y-%m")})
     alvos = defaultdict(list)                        # cid -> [(ref, mid)]
@@ -296,6 +296,18 @@ def resgatar_audios(dias=31, pausa=0.8):
             if (it.get("audioTextContent") or "").strip():
                 ref.set({"transcricao": it["audioTextContent"][:20000], "transcricao_origem": "ce"}, merge=True)
                 R["feitos"] += 1; continue
+            if not it.get("fileData"):          # o CE so transcreve depois de baixar a midia para o storage dele
+                import urllib.parse as _up
+                st0, js0 = _cc_post("/message/download-image/" + _up.quote(str(it["providerMessageId"]), safe=""))
+                if st0 == 410:
+                    R["expirados"] += 1; seguidos = 0; time.sleep(pausa); continue
+                if st0 not in (200, 201):
+                    R["erros"] += 1; seguidos += 1
+                    R["ultimo_erro"] = {"etapa": "download", "status": st0, "msg": (js0 or {}).get("message") if isinstance(js0, dict) else None}
+                    if st0 in (401, 402, 403) or seguidos >= 8:
+                        R["estado"] = "parado"; R["motivo"] = "CE recusou o download (%s)" % st0
+                        _salvar_resgate(R); return dict(R)
+                    continue
             st, js = _cc_post("/message/transcribe", {"messageProviderId": it["providerMessageId"]})
             txt = (js or {}).get("audioTextContent") if isinstance(js, dict) else None
             if st in (200, 201) and txt:
@@ -325,7 +337,7 @@ def _salvar_resgate(R):
 def _resgate_job():
     try:
         d = _db().collection(_c.COLL_EST).document("resgate_audio").get().to_dict() or {}
-        if d.get("estado") in ("concluido", "parado"):
+        if d.get("estado") in ("concluido", "parado") and d.get("versao") == 2:
             ST["resgate_audio"] = d; return
         time.sleep(20)
         resgatar_audios()

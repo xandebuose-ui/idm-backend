@@ -1320,9 +1320,9 @@ def aplicar_regra(texto, titulo, quem="Xandao (29/11, no chat)"):
 def _refazer_v4_job():
     """29/11: aplica as correcoes do Xandao e refaz o resumo da semana 23/11 SEM enviar. Ele valida no chat antes."""
     ref = _db().collection(_c.COLL_EST).document("refazer_v4_29nov")
-    if (ref.get().to_dict() or {}).get("feito"):
+    if (ref.get().to_dict() or {}).get("fim"):
         return
-    ref.set({"feito": True, "inicio": _c._iso()}, merge=True)
+    ref.set({"inicio": _c._iso(), "tentativa": _c._iso()}, merge=True)   # retoma sozinho se o Render reiniciar no meio
     time.sleep(60)
     out = {}
     try:

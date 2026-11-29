@@ -1748,6 +1748,26 @@ def calibracao_diag_audio():
     _SONDA["t"] = _tm.time()
     return _cals.diag_audio_invalido()
 
+@app.get("/calibracao/audios_por_quem")
+def calibracao_audios_por_quem(dias: int = 30):
+    """29/11: audios dos ultimos N dias por quem mandou (lead/equipe) x tem transcricao. So contagens."""
+    import datetime as _d
+    from collections import Counter as _C
+    db = _fw._get_db()
+    corte = (_d.datetime.utcnow() - _d.timedelta(days=dias)).strftime("%Y-%m-%dT%H:%M")
+    meses = sorted({(_d.datetime.utcnow() - _d.timedelta(days=k)).strftime("%Y-%m") for k in (0, dias)})
+    c = _C()
+    for dref in [d.reference for d in db.collection("escuta_conversas").select([]).stream()]:
+        for mes in meses:
+            for m in list(dref.collection("msgs_" + mes).where("tipo", "in", ["audio", "ptt", "voice"]).stream()):
+                x = m.to_dict() or {}
+                if str(x.get("data") or "") < corte:
+                    continue
+                tem = bool((x.get("transcricao") or "").strip())
+                semana = "ate_7d" if str(x.get("data") or "") >= (_d.datetime.utcnow() - _d.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M") else "8_a_%dd" % dias
+                c["%s|%s|%s" % (x.get("de"), "com_texto" if tem else "sem_texto", semana)] += 1
+    return dict(sorted(c.items()))
+
 @app.get("/calibracao/status")
 def calibracao_status():
     """27/11: estado da calibracao do Jarbas (so contagens, sem PII)."""

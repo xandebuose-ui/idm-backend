@@ -1605,7 +1605,7 @@ def api_leads_termometro(authorization: str = Header(default="")):
     _uid, _p = _usuario_leads(authorization)
     _maybe_tick()
     return {"ok": True, "quando": _TERM["quando"], "result": _TERM["result"],
-            "eu": {"gestao": bool(_p.get("master") is True or _p.get("role") == "gestao")}}
+            "eu": {"gestao": bool(_p.get("master") is True or _p.get("role") == "gestao"), "master": _p.get("master") is True}}
 
 _TIPOS_FORA = {"fornecedor_parceiro": "Fornecedor / parceiro", "equipe_interna": "Equipe", "teste_interno": "Teste", "spam": "Spam"}
 
@@ -1709,6 +1709,33 @@ def calibracao_teste_rotas_ce():
         return _cals.ST.get("teste_rotas_ce") or {"aguarde": True}
     _SONDA["t"] = _tm.time()
     return _cals.teste_rotas_ce()
+
+def _so_master(authorization):
+    uid, perfil = _usuario_leads(authorization)
+    if perfil.get("master") is not True:
+        raise HTTPException(status_code=403, detail="só o master")
+    return uid, perfil
+
+@app.get("/api/calibracao")
+def api_calibracao(authorization: str = Header(default="")):
+    """28/11: aba Calibracao (so master): resumos semanais, propostas e versoes do cerebro."""
+    _so_master(authorization)
+    import calib_semana as _cals
+    return _cals.listar()
+
+@app.post("/api/calibracao/decidir")
+def api_calibracao_decidir(semana: str, i: int, acao: str, authorization: str = Header(default="")):
+    uid, perfil = _so_master(authorization)
+    if acao not in ("aprovar", "recusar"):
+        raise HTTPException(status_code=400, detail="acao invalida")
+    import calib_semana as _cals
+    return _cals.decidir(semana, i, acao, perfil.get("name") or uid)
+
+@app.post("/api/calibracao/ativar")
+def api_calibracao_ativar(versao: str, authorization: str = Header(default="")):
+    uid, perfil = _so_master(authorization)
+    import calib_semana as _cals
+    return _cals.ativar(versao, perfil.get("name") or uid)
 
 @app.get("/calibracao/status")
 def calibracao_status():

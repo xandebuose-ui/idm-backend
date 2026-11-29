@@ -24,8 +24,10 @@ def _avisa(conv_id, analise, last_date, meta):
         except Exception as e:
             print("[jarbas] hook erro:", repr(e)[:120], flush=True)
 
-_cerebro_cache = None
-def _cerebro():
+_cerebro_cache = None          # texto do arquivo (v1, reserva)
+_CEREBRO = {"t": 0.0, "texto": None, "versao": "v1"}
+
+def _cerebro_arquivo():
     global _cerebro_cache
     if _cerebro_cache is None:
         try:
@@ -34,6 +36,32 @@ def _cerebro():
         except Exception:
             _cerebro_cache = ""
     return _cerebro_cache
+
+def _cerebro():
+    """28/11: versao ATIVA do cerebro (jarbas_cerebro/ativo no banco, aprovada pelo Xandao). Sem banco: arquivo v1."""
+    now = time.time()
+    if _CEREBRO["texto"] is not None and now - _CEREBRO["t"] < 300:
+        return _CEREBRO["texto"]
+    texto, versao = _cerebro_arquivo(), "v1"
+    try:
+        db = _fw._get_db()
+        a = (db.collection("jarbas_cerebro").document("ativo").get().to_dict() or {}) if db else {}
+        v = a.get("versao")
+        if v and v != "v1":
+            d = db.collection("jarbas_cerebro").document(v).get().to_dict() or {}
+            if (d.get("texto") or "").strip():
+                texto, versao = d["texto"], v
+    except Exception:
+        pass
+    _CEREBRO.update({"t": now, "texto": texto, "versao": versao})
+    return texto
+
+def versao_ativa():
+    _cerebro()
+    return _CEREBRO["versao"]
+
+def recarregar_cerebro():
+    _CEREBRO["t"] = 0.0
 
 def _transcript(conv_id, max_msgs=40):
     try:                                    # 30/10 passo 4: banco primeiro (ultimas mensagens), CliniChat so se faltar

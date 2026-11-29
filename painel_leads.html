@@ -28,6 +28,10 @@ header{position:sticky;top:0;z-index:10;background:var(--surface);border-bottom:
 .head{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;padding:14px 0}
 .brand{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}.brand h1{font-size:1.4rem;letter-spacing:-.01em}
 .brand .tag{font-size:.9rem;color:var(--brand);font-weight:700}
+.calbtn{margin-right:10px;border:1px solid var(--brand);color:var(--brand);background:#fff;border-radius:8px;padding:5px 10px;font:inherit;font-weight:700;cursor:pointer}
+.calres{white-space:pre-wrap;font-size:.86rem;background:#faf8ff;border:1px solid #eee;border-radius:10px;padding:10px;max-height:46vh;overflow:auto}
+.prop{border:1px solid #e5e5e5;border-radius:10px;padding:10px;margin:8px 0}.prop .ac button{margin:6px 6px 0 0;border-radius:8px;padding:6px 12px;border:0;font:inherit;font-weight:700;cursor:pointer}
+.prop .ok{background:#2e8b57;color:#fff}.prop .no{background:#eee}.vers button{margin:4px 6px 0 0;border:1px solid #ddd;background:#fff;border-radius:8px;padding:4px 9px;cursor:pointer}
 .upd{font-size:.8rem;color:var(--muted);display:flex;align-items:center;gap:7px}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--cs);box-shadow:0 0 0 4px var(--brand-soft)}
 section{margin-top:24px}
@@ -117,7 +121,7 @@ footer{margin:28px 0 14px;font-size:.76rem;color:var(--muted);text-align:center}
 </style></head><body>
 <header><div class="wrap head">
   <div class="brand"><h1>Painel de Leads</h1><span class="tag">IDM · Instituto Dayane Mafra</span></div>
-  <div class="upd"><span class="dot"></span><span id=upd>carregando…</span></div>
+  <div class="upd"><button id=btnCalib class=calbtn style="display:none" onclick="openCalib()">🧠 Calibração</button><span class="dot"></span><span id=upd>carregando…</span></div>
 </div></header>
 <div class="wrap">
   <div id="alertas"></div>
@@ -176,7 +180,7 @@ function acha(conv){for(const g of GRUPOS){const a=DATA[g]||[];for(const l of a)
 async function carrega(){
   try{
     const r=await api('/termometro.json',{cache:'no-store'}).then(r=>r.json());
-    const x=r.result||{};DATA=x;EU=r.eu||{};const c=x.contagem||{};
+    const x=r.result||{};DATA=x;EU=r.eu||{};if(EU.master&&E('btnCalib'))E('btnCalib').style.display='';const c=x.contagem||{};
     const cr=x.cracha||{};
     E('alertas').dataset.cr=(cr.vencido?'<div class=alertbar>⛔ Crachá da CliniChat VENCIDO: nada novo entra no painel até renovar.</div>':((cr.expira_em_horas!=null&&cr.expira_em_horas<=72)?'<div class=alertbar>⚠ Crachá da CliniChat vence em '+Math.floor(cr.expira_em_horas)+' h. Avise o Xandão para renovar.</div>':''));
     const at=x.atencao||[];
@@ -194,6 +198,26 @@ async function carrega(){
     if(VIEW.g&&E('drawer').classList.contains('open')){const st=E('dbody').scrollTop;openGroup(VIEW.g,true);E('dbody').scrollTop=st;}
   }catch(e){E('upd').textContent='erro ao carregar';}
 }
+let CAL=null;
+async function openCalib(){openDrawer();VIEW={calib:1};
+  E('dhead').innerHTML='<b>🧠 Calibração do Jarbas</b><button class="iconbtn" aria-label="Fechar" onclick="closeDrawer()">✕</button>';
+  E('dbody').innerHTML='<div class=load>Carregando…</div>';
+  try{CAL=await api('/../calibracao',{cache:'no-store'}).then(r=>r.json());}catch(e){E('dbody').innerHTML='<div class=load>Sem acesso.</div>';return;}
+  renderCalib();}
+function renderCalib(){const c=CAL||{};const s=(c.semanas||[])[0];let h='';
+  if(!s){h+='<div class=load>Ainda não há resumo semanal.</div>';}
+  else{h+='<div class=block><div class=t>Semana de '+esc(s.semana)+(s.previa?' (prévia)':'')+'</div><div class=calres>'+esc(s.texto||'')+'</div></div>';
+    h+='<div class=block><div class=t>Propostas para o cérebro</div>'+((s.propostas||[]).length?'':'<p>Nenhuma proposta nesta semana.</p>')+
+    (s.propostas||[]).map((p,i)=>'<div class=prop><b>'+esc(p.titulo)+'</b> <span style="color:var(--muted)">('+esc(p.forca||'')+', '+(p.evidencia_n||0)+' casos)</span><p>'+esc(p.o_que_muda)+'</p>'+
+      (p.antes?'<p><i>Antes:</i> '+esc(p.antes)+'</p>':'')+(p.depois?'<p><i>Depois:</i> '+esc(p.depois)+'</p>':'')+
+      ((p.status==='aprovada'||p.status==='recusada')?'<p><b>'+(p.status==='aprovada'?'✅ Aprovada'+(p.versao_criada?' → '+esc(p.versao_criada):''):'❌ Recusada')+'</b></p>':
+      '<div class=ac><button class=ok onclick="decide(\''+s.semana+'\','+i+',\'aprovar\')">Aprovar</button><button class=no onclick="decide(\''+s.semana+'\','+i+',\'recusar\')">Recusar</button></div>')+'</div>').join('')+'</div>';}
+  h+='<div class=block><div class=t>Versões do cérebro · ativa: '+esc(c.ativa||'v1')+'</div><div class=vers>'+(c.versoes||[]).map(v=>'<div>'+esc(v.versao)+' · '+esc(v.ajuste||'')+(v.versao===c.ativa?' <b>(ativa)</b>':' <button onclick="ativa(\''+v.versao+'\')">Voltar para esta</button>')+'</div>').join('')+'</div></div>';
+  E('dbody').innerHTML=h;}
+async function decide(sem,i,ac){if(ac==='aprovar'&&!confirm('Aprovar e criar nova versão do cérebro do Jarbas?'))return;
+  const r=await api('/../calibracao/decidir?semana='+encodeURIComponent(sem)+'&i='+i+'&acao='+ac,{method:'POST'}).then(r=>r.json());
+  if(!r.ok)alert(r.erro||'Falhou');openCalib();}
+async function ativa(v){if(!confirm('Ativar a versão '+v+' do cérebro?'))return;await api('/../calibracao/ativar?versao='+encodeURIComponent(v),{method:'POST'});openCalib();}
 function openDrawer(){E('drawer').classList.add('open');E('scrim').classList.add('open');E('drawer').setAttribute('aria-hidden','false');}
 function closeDrawer(){VIEW={};E('drawer').classList.remove('open');E('scrim').classList.remove('open');E('drawer').setAttribute('aria-hidden','true');}
 function item(key,l){

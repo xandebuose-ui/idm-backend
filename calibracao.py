@@ -77,6 +77,13 @@ def _fone(p):
     import motor_cruzamento as _cruz
     return _cruz._fone(p)
 
+def _versao():
+    try:
+        import jarbas as _jb
+        return _jb.versao_ativa()
+    except Exception:
+        return CEREBRO_VERSAO
+
 def _sid(cid, last_date):
     return "%s_%s" % (cid, re.sub(r"[^0-9]", "", str(last_date or ""))[:17] or "x")
 
@@ -177,7 +184,7 @@ def registrar_sugestao(conv_id, analise, last_date, meta):
                  "conducao": analise.get("conducao"), "temperatura": analise.get("temperatura"),
                  "temp_termometro": meta.get("temperatura"),
                  "pipeline_antes": pz, "estagio_antes": est, "dono": dono, "dono_v": _vkey(dono),
-                 "modelo": os.environ.get("JARBAS_MODEL", "claude-sonnet-5-5"), "cerebro": CEREBRO_VERSAO,
+                 "modelo": os.environ.get("JARBAS_MODEL", "claude-sonnet-5-5"), "cerebro": _versao(),
                  "aberturas": [], "copias": [], "status": "aguardando"})
         db.collection(COLL_CONV).document(cid).set({"ultima_sid": sid, "ultima_em": _iso(agora)}, merge=True)
         ST["registro"]["gravadas_boot"] += 1

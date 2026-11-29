@@ -449,7 +449,7 @@ def _gravar_bf(fone, lead, tr, an, custo):
         "sugerido_dia": _c._sp(tr["t"]).date().isoformat(),
         "texto": an.get("mensagem"), "diagnostico": an.get("diagnostico"), "conducao": an.get("conducao"),
         "temperatura": an.get("temperatura"), "pipeline_antes": None, "estagio_antes": None,
-        "modelo": MODELO, "cerebro": _c.CEREBRO_VERSAO, "aberturas": [], "copias": [], "status": "aguardando",
+        "modelo": MODELO, "cerebro": _c._versao(), "aberturas": [], "copias": [], "status": "aguardando",
         "custo_usd": round(custo, 5), "gerado_em": _c._iso()})
 
 def _existentes(prefixo="bf_"):
@@ -542,6 +542,10 @@ def backfill_lote_coletar():
     ref.set({"estado": "coletado", "gravados": n, "custo_usd": round(custo, 3), "coletado_em": _c._iso()}, merge=True)
     ST["backfill"].update({"estado": "lote_coletado", "lote_gravados": n, "lote_custo": round(custo, 3)})
     detectar_backfill()
+    try:
+        regen_com_audio()                        # as do lote foram geradas antes do resgate dos audios
+    except Exception as e:
+        ST["backfill"]["regen_erro"] = repr(e)[:120]
     return {"ok": True, "gravados": n, "custo_usd": round(custo, 3)}
 
 def detectar_backfill(limite=3000):
@@ -563,6 +567,139 @@ def detectar_backfill(limite=3000):
         except Exception as e:
             print("[calib-bf] detectar erro:", repr(e)[:100], flush=True)
     return n
+
+
+# ================================================================ refazer as sugestoes que tinham audio antes
+def regen_com_audio(teto_usd=5.0):
+    """Refaz SO as sugestoes do backfill cuja conversa tinha, antes do momento da sugestao, um audio que agora tem texto."""
+    import anthropic
+    cli = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=2, timeout=60)
+    db = _db()
+    G = ST.setdefault("regen_audio", {})
+    G.update({"estado": "procurando", "refeitas": 0, "custo_usd": 0.0, "erros": 0, "inicio": _c._iso()})
+    docs = [d for d in db.collection(COLL_SUG).where("origem", "==", "backfill").stream()]
+    por_fone = defaultdict(list)
+    for d in docs:
+        x = d.to_dict() or {}
+        if x.get("fone") and not x.get("audio_regen"):
+            por_fone[x["fone"]].append((d.reference, x))
+    G["candidatas"] = sum(len(v) for v in por_fone.values()); G["estado"] = "refazendo"
+    for fone, lst in por_fone.items():
+        t_min = min(_c._parse(x.get("last_date")) for _, x in lst if _c._parse(x.get("last_date")))
+        ms = [m for m in _c._msgs_fone(fone, t_min - dt.timedelta(days=60)) if m.get("de") in ("lead", "equipe")]
+        audios = [m for m in ms if (m.get("tipo") or "").lower() in _AUDIO and (m.get("transcricao") or "").strip()]
+        if not audios:
+            continue
+        for ref, x in lst:
+            t = _c._parse(x.get("last_date"))
+            cid = str(x.get("conv"))
+            if not t or not any(str(a.get("conv")) == cid and a["_t"] <= t for a in audios):
+                continue
+            if G["custo_usd"] >= teto_usd:
+                G["estado"] = "teto"; return dict(G)
+            linhas = [y for y in (_linha(m) for m in ms if str(m.get("conv")) == cid and m["_t"] <= t) if y][-60:]
+            try:
+                msg = cli.messages.create(**_params({"cid": cid, "t": t, "linhas": linhas}, x.get("nome")))
+                an = _extrair(msg); cu = _custo(getattr(msg, "usage", None))
+                G["custo_usd"] = round(G["custo_usd"] + cu, 4)
+                if an and an.get("mensagem"):
+                    ref.set({"texto": an["mensagem"], "diagnostico": an.get("diagnostico"), "conducao": an.get("conducao"),
+                             "temperatura": an.get("temperatura"), "audio_regen": True, "regen_em": _c._iso(),
+                             "status": "aguardando", "classe": None, "similaridade": None, "uso": None, "resultado": None,
+                             "custo_usd": round(float(x.get("custo_usd") or 0) + cu, 5)}, merge=True)
+                    G["refeitas"] += 1
+            except Exception as e:
+                G["erros"] += 1; G["ultimo_erro"] = repr(e)[:120]
+            time.sleep(0.3)
+    detectar_backfill()
+    G["estado"] = "ok"; G["fim"] = _c._iso()
+    return dict(G)
+
+def _regen_job():
+    ref = _db().collection(_c.COLL_EST).document("regen_audio")
+    if (ref.get().to_dict() or {}).get("feito_v1"):
+        return
+    time.sleep(60)
+    r = regen_com_audio()
+    ref.set({"feito_v1": True, "r": json.loads(json.dumps(r, default=str))}, merge=True)
+
+
+# ================================================================ aprovacao e versoes do cerebro
+def listar():
+    db = _db()
+    sem = []
+    for d in db.collection(COLL_RES).stream():
+        x = d.to_dict() or {}
+        sem.append({"semana": d.id, "gerado_em": x.get("gerado_em"), "previa": x.get("previa"), "texto": x.get("texto"),
+                    "propostas": x.get("propostas") or []})
+    sem.sort(key=lambda x: x["semana"], reverse=True)
+    vers = []
+    for d in db.collection("jarbas_cerebro").stream():
+        if d.id == "ativo":
+            continue
+        x = d.to_dict() or {}
+        vers.append({"versao": d.id, "criado_em": x.get("criado_em"), "por": x.get("por"),
+                     "ajuste": (x.get("ajuste") or {}).get("titulo"), "semana": x.get("semana")})
+    vers.sort(key=lambda v: int(re.sub(r"\D", "", v["versao"]) or 0))
+    import jarbas as _jb
+    return {"semanas": sem[:8], "versoes": [{"versao": "v1", "ajuste": "Cérebro original (arquivo)"}] + vers,
+            "ativa": _jb.versao_ativa()}
+
+def decidir(semana, i, acao, quem):
+    import jarbas as _jb
+    db = _db()
+    ref = db.collection(COLL_RES).document(semana)
+    doc = ref.get().to_dict() or {}
+    props = doc.get("propostas") or []
+    if not (0 <= i < len(props)):
+        return {"ok": False, "erro": "proposta inexistente"}
+    p = props[i]
+    if p.get("status") in ("aprovada", "recusada"):
+        return {"ok": False, "erro": "já decidida (%s)" % p.get("status")}
+    p["status"] = "aprovada" if acao == "aprovar" else "recusada"
+    p["decidido_por"] = quem; p["decidido_em"] = _c._iso()
+    nova = None
+    if acao == "aprovar":
+        atual = _jb._cerebro()
+        n = len([d for d in db.collection("jarbas_cerebro").stream() if d.id != "ativo"]) + 2
+        nova = "v%d" % n
+        cab = "## Ajustes aprovados pelo gestor (calibração semanal)"
+        texto = atual if cab in atual else atual.rstrip() + "\n\n" + cab
+        texto += "\n- %s (semana de %s)" % ((p.get("texto_para_cerebro") or p.get("o_que_muda") or "").strip(), semana)
+        db.collection("jarbas_cerebro").document(nova).set({"texto": texto, "criado_em": _c._iso(), "por": quem, "semana": semana,
+                                                            "base": _jb.versao_ativa(), "ajuste": {k: p.get(k) for k in ("titulo", "o_que_muda", "texto_para_cerebro")}})
+        db.collection("jarbas_cerebro").document("ativo").set({"versao": nova, "em": _c._iso(), "por": quem})
+        p["versao_criada"] = nova
+        _jb.recarregar_cerebro()
+    props[i] = p
+    ref.set({"propostas": props}, merge=True)
+    return {"ok": True, "status": p["status"], "versao": nova}
+
+def ativar(versao, quem):
+    import jarbas as _jb
+    db = _db()
+    if versao != "v1" and not db.collection("jarbas_cerebro").document(versao).get().exists:
+        return {"ok": False, "erro": "versão inexistente"}
+    db.collection("jarbas_cerebro").document("ativo").set({"versao": versao, "em": _c._iso(), "por": quem})
+    _jb.recarregar_cerebro()
+    return {"ok": True, "ativa": versao}
+
+_CUSTO = {"t": 0.0, "d": {}}
+def custo_erros():
+    """{erro: (leads perdidos/esfriados, leads com o erro)} do resumo mais recente (cache 10 min). Para o selo do alinhamento."""
+    if time.time() - _CUSTO["t"] < 600:
+        return _CUSTO["d"]
+    out = {}
+    try:
+        docs = sorted(_db().collection(COLL_RES).stream(), key=lambda d: d.id, reverse=True)
+        if docs:
+            for e in ((docs[0].to_dict() or {}).get("numeros") or {}).get("erros") or []:
+                if e.get("k"):
+                    out[e["k"]] = (int(e.get("perdidos") or 0), int(e.get("leads") or 0))
+    except Exception:
+        pass
+    _CUSTO.update({"t": time.time(), "d": out})
+    return out
 
 
 # ================================================================ resumo semanal
@@ -951,6 +1088,7 @@ def iniciar(sched):
         return
     sched.add_job(_semanal, "cron", day_of_week="mon", hour=7, minute=0, max_instances=1)
     sched.add_job(backfill_lote_coletar, "interval", minutes=20, max_instances=1, coalesce=True)
+    threading.Thread(target=_regen_job, daemon=True).start()
     if os.environ.get("CALIB_RESGATE_AUDIO_ON", "1") != "0":
         threading.Thread(target=_resgate_job, daemon=True).start()
     if os.environ.get("CALIB_PREVIA_ON", "1") != "0":

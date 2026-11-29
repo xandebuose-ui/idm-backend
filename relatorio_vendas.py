@@ -287,7 +287,15 @@ def _cartao(f, n, d):
     for k, v, q, _ in f["erros"]:
         rot = ERROS[k][0].format(v=v, q=q, sla=SLA_1A_MIN)
         r = f["rep"].get(k, 1)
-        L.append("❌ %s%s" % (rot, "  🔁 %dº dia" % r if r >= 2 else ""))
+        selo = ""
+        try:   # 28/11: erro que mais custa lead (do resumo semanal da calibracao)
+            import calib_semana as _cs
+            pe, le = _cs.custo_erros().get(k, (0, 0))
+            if pe >= 2:
+                selo = "  ⚠️ este erro já custou %d leads" % pe
+        except Exception:
+            pass
+        L.append("❌ %s%s%s" % (rot, "  🔁 %dº dia" % r if r >= 2 else "", selo))
         if ERROS[k][1] not in comos:
             comos.append(ERROS[k][1])
     if comos:

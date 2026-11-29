@@ -166,6 +166,11 @@ _FERRAMENTA = {
             "valor_centavos": {"type": "integer"}, "vencimento": {"type": "string", "description": "AAAA-MM-DD"},
             "documento": {"type": "string", "description": "numero da NF ou titulo"},
             "linha_digitavel": {"type": "string"},
+            "credito_evento": {"type": "string", "enum": ["inclusao", "exclusao", "consulta", "nenhum"],
+                               "description": "so para alertas de Serasa/Boa Vista/SPC/Quod sobre CPF ou CNPJ"},
+            "credor_cnpj": {"type": "string", "description": "CNPJ do credor citado no alerta, so numeros"},
+            "credor_nome": {"type": "string", "description": "nome do credor se o e-mail trouxer"},
+            "titular": {"type": "string", "description": "de quem e o CPF/CNPJ afetado (ex.: Dayane, DM Master)"},
         },
         "required": ["categoria", "legitimidade", "motivo_legitimidade", "urgencia", "resumo"],
     },
@@ -175,7 +180,11 @@ _SISTEMA = """Voce tria e-mails da empresa DM Master Clinic Ltda (CNPJ 05.575.58
 Regras de legitimidade:
 - Use os cabecalhos de autenticacao: SPF/DKIM/DMARC 'fail' ou dominio do remetente diferente da empresa citada = forte sinal de golpe.
 - O INPI nunca envia boleto. "Edicao anual de marcas", "guia de marcas" e similares sao golpe.
-- Ofertas do Serasa (limpa nome, desconto, sabadao) sao propaganda; "nova anotacao no CNPJ" do dominio oficial do Serasa e real e urgente.
+- Birôs de credito (Serasa, Boa Vista/SCPC, SPC Brasil, Quod): todo ALERTA de monitoramento de CPF ou CNPJ vindo do dominio
+  oficial ("Saude do seu Negocio", "nova anotacao", "divida negativada", "divida excluida", "seu score mudou por divida",
+  protesto, consulta ao CPF/CNPJ) e categoria "negativacao", legitimidade "real" e urgencia "imediata", MESMO quando a
+  noticia e boa (divida excluida). Preencha credito_evento (inclusao/exclusao/consulta), credor_cnpj, credor_nome e titular.
+  So sao propaganda as OFERTAS desses birôs (limpa nome, feirao, desconto, sabadao, planos, score gratis) sem alerta concreto.
 - Boleto: confira se o beneficiario bate com a empresa remetente e se o valor e o vencimento do boleto batem com o e-mail.
 Categorias urgentes (urgencia=imediata): processo, intimacao, citacao, notificacao extrajudicial, protesto em cartorio,
 negativacao/anotacao no CNPJ, e qualquer coisa da Provincia Marcas (disputa em andamento).
@@ -286,8 +295,96 @@ def _fornecedor_existe(forn):
         return True   # na duvida nao chama de novo
     return False
 
+# ----------------------------------------------------------------- CNPJ -> empresa (BrasilAPI, cache fin_meta)
+_CNPJ_RE = re.compile(r"\b(\d{2})\.?(\d{3})\.?(\d{3})/?(\d{4})-?(\d{2})\b")
+_PROPRIOS = ("05575588000125",)
+
+def _so_num(x):
+    return re.sub(r"\D", "", x or "")
+
+def _cnpjs_no_texto(txt):
+    vistos = []
+    for m in _CNPJ_RE.finditer(txt or ""):
+        n = "".join(m.groups())
+        if n not in _PROPRIOS and n not in vistos:
+            vistos.append(n)
+    return vistos
+
+def _fmt_cnpj(n):
+    return "%s.%s.%s/%s-%s" % (n[:2], n[2:5], n[5:8], n[8:12], n[12:]) if len(n) == 14 else n
+
+def consultar_cnpj(cnpj):
+    """Razao social e nome fantasia pela base publica da Receita. Cache permanente em fin_meta/cnpj_<n>."""
+    n = _so_num(cnpj)
+    if len(n) != 14:
+        return None
+    try:
+        ref = _fw._get_db().collection(META).document("cnpj_" + n)
+        snap = ref.get()
+        if snap.exists:
+            return snap.to_dict()
+    except Exception:
+        ref = None
+    info = None
+    for url in ("https://brasilapi.com.br/api/cnpj/v1/" + n, "https://publica.cnpj.ws/cnpj/" + n):
+        try:
+            req = _ur.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+            d = json.loads(_ur.urlopen(req, timeout=15).read().decode("utf-8"))
+            if "razao_social" in d:
+                est = d.get("estabelecimento") or {}
+                info = {"cnpj": n, "razao_social": d.get("razao_social") or "",
+                        "nome_fantasia": d.get("nome_fantasia") or est.get("nome_fantasia") or "",
+                        "atividade": d.get("cnae_fiscal_descricao") or (est.get("atividade_principal") or {}).get("descricao") or "",
+                        "fonte": url.split("/")[2]}
+                break
+        except Exception:
+            continue
+    if info and ref is not None:
+        try:
+            ref.set(info)
+        except Exception:
+            pass
+    return info
+
+def _nome_empresa(info):
+    if not info:
+        return None
+    rz = (info.get("razao_social") or "").title()
+    nf = (info.get("nome_fantasia") or "").strip()
+    if nf and not " ".join(_norm(rz)).startswith(" ".join(_norm(nf))):
+        return "%s (%s)" % (nf.title(), rz)
+    return rz
+
+def _enriquecer_credor(doc, t):
+    if t.get("categoria") != "negativacao":
+        return t
+    n = _so_num(t.get("credor_cnpj"))
+    if len(n) != 14:
+        achados = _cnpjs_no_texto(doc.get("texto"))
+        n = achados[0] if achados else ""
+    if n:
+        t["credor_cnpj"] = n
+        info = consultar_cnpj(n)
+        if info:
+            t["credor_empresa"] = _nome_empresa(info)
+            t["credor_atividade"] = info.get("atividade")
+    return t
+
+def _linha_credor(t):
+    n = t.get("credor_cnpj") or ""
+    emp = t.get("credor_empresa") or t.get("credor_nome") or "empresa não identificada"
+    return "%s%s" % (emp, (" · CNPJ " + _fmt_cnpj(n)) if n else "")
+
+_EVENTO = {"inclusao": "🔴 *NOVA negativação*", "exclusao": "🟢 *Negativação EXCLUÍDA*",
+           "consulta": "🟡 *Consulta ao cadastro*"}
+
 # ----------------------------------------------------------------- processamento
 def _texto_urgente(doc, t):
+    if t.get("categoria") == "negativacao":
+        cab = _EVENTO.get(t.get("credito_evento"), "🔴 *Alerta de negativação*")
+        return "%s%s\nCredor: %s\n%s\n\nDe: %s\nConta: %s" % (
+            cab, (" · " + t["titular"]) if t.get("titular") else "", _linha_credor(t),
+            t.get("resumo"), doc.get("de"), doc.get("conta"))
     return "🔴 *Alerta financeiro / jurídico*\n%s\n\nDe: %s\nAssunto: %s\nConta: %s\nAvaliação: %s (%s)" % (
         t.get("resumo"), doc.get("de"), doc.get("assunto"), doc.get("conta"),
         t.get("legitimidade"), t.get("motivo_legitimidade"))
@@ -307,6 +404,7 @@ def processar_pendentes(limite=15):
                 if t.get("legitimidade") == "duvidoso":
                     t = _triar(doc, MODELO_DUVIDA)
                     t["modelo"] = MODELO_DUVIDA
+                t = _enriquecer_credor(doc, t)
                 conf = None
                 if t.get("categoria") == "conta_pagar" and t.get("legitimidade") == "real":
                     conf = conferir_ce(t)
@@ -358,10 +456,6 @@ def montar_resumo():
                 pagar.append(linha)
     db = _fw._get_db()
     sugs = [s.to_dict() for s in db.collection(SUG).where("status", "==", "pendente_aprovacao").limit(30).stream()]
-    ontem = (dt.datetime.utcnow() - dt.timedelta(days=1)).isoformat()
-    emails = [e.to_dict() for e in db.collection(COLL).where("processado_em", ">=", ontem).limit(200).stream()]
-    golpes = [e for e in emails if (e.get("triagem") or {}).get("legitimidade") == "golpe"]
-    receb = [e for e in emails if (e.get("triagem") or {}).get("categoria") == "recebimento"]
 
     def bloco(titulo, linhas, limite=15):
         if not linhas:
@@ -378,8 +472,6 @@ def montar_resumo():
               bloco("Vencidas em aberto no CE", vencidas),
               bloco("A pagar nos próximos 7 dias", pagar),
               bloco("A receber nos próximos 7 dias (valores do CE)", receber, 8)]
-    if receb:
-        partes.append("*Recebimentos avisados por e-mail (24h):* %d" % len(receb))
     if sugs:
         s = "*Para você aprovar (%d):*" % len(sugs)
         for g in sugs[:10]:
@@ -394,8 +486,49 @@ def montar_resumo():
             elif r == "fornecedor_novo":
                 s += "\n%s · fornecedor novo, cadastrar no CE" % t.get("fornecedor")
         partes.append(s)
+    return "\n\n".join(partes)
+
+# 2a mensagem das 08h (pedido do Xandao 29/11): e-mails relevantes das ultimas 24h, separada para nao ficar longa
+_GRUPOS = [("negativacao", "Negativações (Serasa, SPC, Boa Vista, Quod)"), ("juridico", "Jurídico"),
+           ("disputa", "Disputas em andamento"), ("conta_pagar", "Contas e boletos"),
+           ("recebimento", "Recebimentos"), ("banco", "Bancos"), ("orgao_publico", "Órgãos públicos"),
+           ("outro", "Acessos, sistemas e outros")]
+_CONTA_CURTA = {"dmmasterclinic": "DM", "dradayanemafra": "Dayane"}
+
+def montar_resumo_emails(horas=24):
+    hoje = _agora_sp().date()
+    desde = (dt.datetime.utcnow() - dt.timedelta(hours=horas)).isoformat()
+    db = _fw._get_db()
+    emails = [e.to_dict() for e in db.collection(COLL).where("processado_em", ">=", desde).limit(300).stream()]
+    golpes, por = 0, {}
+    for e in emails:
+        t = e.get("triagem") or {}
+        if t.get("legitimidade") == "golpe":
+            golpes += 1
+            continue
+        if t.get("categoria") == "propaganda" or t.get("legitimidade") == "propaganda":
+            continue
+        por.setdefault(t.get("categoria") or "outro", []).append((e, t))
+    partes = ["📬 *E-mails relevantes · %s (últimas %dh)*" % (hoje.strftime("%d/%m"), horas)]
+    for cat, titulo in _GRUPOS:
+        itens = por.get(cat) or []
+        if not itens:
+            continue
+        s = "*%s (%d):*" % (titulo, len(itens))
+        for e, t in sorted(itens, key=lambda x: x[0].get("data") or "")[:12]:
+            conta = _CONTA_CURTA.get((e.get("conta") or "").split("@")[0], e.get("conta") or "")
+            if cat == "negativacao":
+                ev = {"inclusao": "🔴 incluída", "exclusao": "🟢 excluída", "consulta": "🟡 consulta"}.get(t.get("credito_evento"), "⚠️")
+                s += "\n%s · %s%s · %s" % (ev, _linha_credor(t), (" · " + t["titular"]) if t.get("titular") else "", conta)
+            else:
+                s += "\n[%s] %s" % (conta, (t.get("resumo") or e.get("assunto") or "")[:110])
+        if len(itens) > 12:
+            s += "\n(+%d)" % (len(itens) - 12)
+        partes.append(s)
+    if len(partes) == 1:
+        partes.append("Nenhum e-mail relevante. Só propaganda ou nada novo.")
     if golpes:
-        partes.append("*Golpes barrados (24h):* %d" % len(golpes))
+        partes.append("*Golpes barrados:* %d" % golpes)
     return "\n\n".join(partes)
 
 def enviar_resumo():
@@ -403,8 +536,9 @@ def enviar_resumo():
         return {"ok": False, "motivo": "desligado"}
     try:
         ok = _enviar(montar_resumo())
-        ST["ultimo_resumo"] = {"em": _agora_sp().isoformat(timespec="minutes"), "ok": ok}
-        return {"ok": ok}
+        ok2 = _enviar(montar_resumo_emails())
+        ST["ultimo_resumo"] = {"em": _agora_sp().isoformat(timespec="minutes"), "ok": ok, "ok_emails": ok2}
+        return {"ok": ok and ok2}
     except Exception as e:
         ST["erro"] = repr(e)[:200]
         return {"ok": False, "erro": repr(e)[:200]}
@@ -421,7 +555,7 @@ def rota_previa(x_idm_secret: str = Header(default="")):
     if not _admin(x_idm_secret):
         raise HTTPException(status_code=401, detail="unauthorized")
     try:
-        return {"texto": montar_resumo()}
+        return {"texto": montar_resumo(), "texto_emails": montar_resumo_emails()}
     except Exception as e:
         return JSONResponse({"erro": repr(e)[:300]}, status_code=200)
 
@@ -430,6 +564,38 @@ def rota_processar(x_idm_secret: str = Header(default="")):
     if not _admin(x_idm_secret):
         raise HTTPException(status_code=401, detail="unauthorized")
     return processar_pendentes()
+
+@router.post("/financeiro/testar")
+def rota_testar(id: str, x_idm_secret: str = Header(default="")):
+    """Tria de novo um e-mail ja salvo e devolve a mensagem que sairia, SEM enviar nem gravar."""
+    if not _admin(x_idm_secret):
+        raise HTTPException(status_code=401, detail="unauthorized")
+    snap = _fw._get_db().collection(COLL).document(id).get()
+    if not snap.exists:
+        raise HTTPException(status_code=404, detail="nao achei")
+    doc = snap.to_dict() or {}
+    t = _enriquecer_credor(doc, _triar(doc, MODELO_TRIAGEM))
+    alerta = (t.get("urgencia") == "imediata" and t.get("legitimidade") in ("real", "duvidoso")
+              and t.get("categoria") in URGENTES)
+    return {"triagem": t, "vai_para_whatsapp": alerta, "mensagem": _texto_urgente(doc, t) if alerta else None}
+
+@router.post("/financeiro/reprocessar")
+def rota_reprocessar(id: str, x_idm_secret: str = Header(default="")):
+    """Volta um e-mail para a fila (status novo); o proximo ciclo tria e alerta de verdade."""
+    if not _admin(x_idm_secret):
+        raise HTTPException(status_code=401, detail="unauthorized")
+    ref = _fw._get_db().collection(COLL).document(id)
+    if not ref.get().exists:
+        raise HTTPException(status_code=404, detail="nao achei")
+    ref.update({"status": "novo"})
+    threading.Thread(target=processar_pendentes, daemon=True).start()
+    return {"ok": True}
+
+@router.get("/financeiro/cnpj")
+def rota_cnpj(n: str, x_idm_secret: str = Header(default="")):
+    if not _admin(x_idm_secret):
+        raise HTTPException(status_code=401, detail="unauthorized")
+    return consultar_cnpj(n) or {"erro": "nao achei"}
 
 def saude():
     return dict(ST)

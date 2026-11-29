@@ -745,16 +745,15 @@ def texto_proposta(semana, props, i):
     p = props[i]
     pend = _pendentes(props)
     pos = [k for k, _ in pend].index(i) + 1 if i in [k for k, _ in pend] else 1
-    L = ["🧠 *Proposta para o cérebro do Jarbas* (%d de %d pendentes · semana de %s)" % (
-            pos, len(pend), dt.date.fromisoformat(semana).strftime("%d/%m")), "",
-         "*%s* (%s, %d casos)" % (p.get("titulo"), p.get("forca", "sinal fraco"), int(p.get("evidencia_n") or 0)),
-         "Muda: %s" % (p.get("o_que_muda") or "")]
+    L = ["🧠 *Proposta %d de %d para o cérebro do Jarbas*" % (pos, len(pend)), "",
+         "*%s*" % p.get("titulo")]
+    if p.get("caso_real"):
+        L += ["", "📍 *Caso real:* %s%s" % (("%s (%s): " % (p.get("caso_lead"), p.get("caso_vendedora"))) if p.get("caso_lead") else "", p["caso_real"])]
     if p.get("antes"):
-        L.append("Antes: %s" % p["antes"])
+        L += ["", "*Hoje o Jarbas:* %s" % p["antes"]]
     if p.get("depois"):
-        L.append("Depois: %s" % p["depois"])
-    L += ["", "Responda *SIM* para aprovar ou *NÃO* para recusar.",
-          "_Também vale: aprovar, recusar, aprovado, recusado, S ou N. Dá para voltar atrás na aba Calibração._"]
+        L += ["*Passa a:* %s" % p["depois"]]
+    L += ["", "Responda *SIM* para aprovar ou *NÃO* para recusar."]
     return _sem_travessao("\n".join(L))
 
 def _enviar_proxima(semana, props):
@@ -916,30 +915,21 @@ def numeros(ini_d, fim_d):
             if res.get("respondeu"):
                 g["respondeu"] += 1
     N["grupos"] = {k: dict(v, pct_respondeu=_pct(v["respondeu"], v["medidos"])) for k, v in grupos.items()}
-    # erros x resultado (leads que conversaram na semana)
+    # erros por fatos objetivos, lendo a conversa inteira de cada lead (v4, 29/11)
+    import calib_analise as _ca
     leads = _leads()
     fones = {s.get("fone") for s in sug if s.get("fone")}
-    E = defaultdict(lambda: {"leads": 0, "perdidos": 0, "ganhos": 0, "valor": 0, "por_v": Counter(), "nomes": []})
     sit_cache = {}
-    for f in fones:
-        l = leads.get(f)
-        if not l:
-            continue
-        sit, _est = sit_cache.setdefault(f, _situacao_hoje(f))
-        dono = next((s.get("vendedora") for s in sug if s.get("fone") == f and s.get("vendedora") in _c.VENDEDORAS), None)
-        for k in _erros_lead(l):
-            e = E[k]; e["leads"] += 1
-            if dono:
-                e["por_v"][dono] += 1
-            if sit == "perdido" or (sit in ("andamento", "sem_oportunidade") and float(l.get("horas_desde_ultima") or 0) > 72):
-                e["perdidos"] += 1
-                e["valor"] += _valor_orc_aberto(db, f)
-                if len(e["nomes"]) < 3:
-                    e["nomes"].append(l.get("nome") or f)
-            elif sit == "ganho":
-                e["ganhos"] += 1
-    N["erros"] = sorted(({"k": k, "txt": ERRO_TXT.get(k, k), **{kk: (dict(vv) if isinstance(vv, Counter) else vv) for kk, vv in v.items()}}
-                         for k, v in E.items()), key=lambda x: (-x["perdidos"], -x["valor"]))
+    def _sit(f):
+        if f not in sit_cache:
+            sit_cache[f] = _situacao_hoje(f)
+        return sit_cache[f]
+    erros, casos, convs, donos = _ca.erros_semana(fones, leads, _sit, ini_d, fim_d, _utc(), lambda f: _valor_orc_aberto(db, f))
+    N["erros"] = erros
+    N["_casos_erro"] = _ca.exemplos(casos)
+    N["_convs"] = convs
+    N["_donos"] = donos
+    N["_leads"] = leads
     N["situacao"] = Counter(v[0] for v in sit_cache.values())
     # audios sem transcricao na semana
     sem_tr = tot_au = 0
@@ -970,29 +960,104 @@ def _casos(sug, n=8):
             "vendedora_diferente_e_lead_respondeu": [caso(s) for s in vend[:n]], "copiou_jarbas_e_lead_sumiu": [caso(s) for s in jarb[:4]]}
 
 _SCH_Q = {"type": "object", "properties": {
-    "decisoes": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+    "casos": {"type": "array", "items": {"type": "object", "properties": {
+        "id": {"type": "string"}, "o_que_aconteceu": {"type": "string"}}, "required": ["id", "o_que_aconteceu"]}},
     "propostas": {"type": "array", "maxItems": 3, "items": {"type": "object", "properties": {
-        "titulo": {"type": "string"}, "o_que_muda": {"type": "string"}, "antes": {"type": "string"},
-        "depois": {"type": "string"}, "evidencia_n": {"type": "integer"}, "texto_para_cerebro": {"type": "string"}},
-        "required": ["titulo", "o_que_muda", "antes", "depois", "evidencia_n", "texto_para_cerebro"]}},
+        "titulo": {"type": "string"}, "hoje_o_jarbas": {"type": "string"}, "passa_a": {"type": "string"},
+        "caso_id": {"type": "string"}, "caso_real": {"type": "string"}, "texto_para_cerebro": {"type": "string"}},
+        "required": ["titulo", "hoje_o_jarbas", "passa_a", "caso_id", "caso_real", "texto_para_cerebro"]}},
     "pauta": {"type": "object", "properties": {"julia": {"type": "string"}, "isadora": {"type": "string"}}},
-    "funcionou": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
-    "nao_funcionou": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
-    "vendedora_melhor": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
-    "falhas_jarbas": {"type": "array", "items": {"type": "string"}, "maxItems": 3}},
-    "required": ["decisoes", "propostas", "pauta", "funcionou", "nao_funcionou"]}
+    "funcionou": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+    "vendedora_melhor": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
+    "falhas_jarbas": {"type": "array", "items": {"type": "string"}, "maxItems": 2}},
+    "required": ["casos", "propostas", "pauta"]}
 
 _SYS_Q = ("Voce e o analista comercial do Instituto Dayane Mafra (clinica de pos-operatorio e estetica em Barueri). "
-          "Recebe numeros da semana e casos reais de conversas de WhatsApp (lead x vendedora x sugestao do Jarbas, o copiloto de IA). "
-          "Leia a conversa inteira de cada caso para entender POR QUE a lead avancou ou morreu. Regras do processo comercial: "
-          "o proximo passo e sempre a Avaliacao (presencial ou online) com 2 horarios oferecidos; preco = faixa/media e "
-          "'a Avaliacao define o valor final', nunca preco fechado antes da Avaliacao; acolher antes de explicar. "
-          "Entregue: ate 3 DECISOES para o dono nesta semana (acao concreta, quem, o que); o que funcionou e o que nao funcionou "
-          "(padroes, com o nome da lead como exemplo); casos em que a vendedora foi melhor que o Jarbas; falhas do Jarbas; "
-          "ate 3 PROPOSTAS de ajuste no cerebro do Jarbas, cada uma com antes/depois e um texto curto pronto para entrar no cerebro; "
-          "e a pauta do alinhamento com 1 caso real por vendedora. Seja especifico, curto e direto, em portugues do Brasil. "
-          "Cada item em no maximo 2 frases. Pense pouco e escreva logo a ferramenta. "
-          "NUNCA use travessao. Nao invente numeros: use so os que recebeu. Se a amostra for pequena, diga que e sinal fraco.")
+          "Cada caso traz a CONVERSA COMPLETA de WhatsApp, do comeco ao fim. Leia a conversa INTEIRA de cada caso antes de "
+          "escrever qualquer coisa sobre ele: nunca julgue por um trecho. "
+          "Regras comerciais do dono: o padrao e conduzir para a Avaliacao (presencial ou online) com 2 horarios na mesma mensagem; "
+          "entrada para garantir uma condicao so vale em situacao especial com prazo real (ex.: campanha com data); "
+          "dar preco quando a lead pede, depois de criado o interesse, e correto e NAO e erro; lead quente que parou de responder "
+          "pede nova tentativa no mesmo dia e, no dia seguinte, ligacao e audio (mensagem longa nao conta); quando uma vendedora "
+          "folga, a outra assume os leads quentes dela. "
+          "Tarefas: (1) para CADA caso, 'o_que_aconteceu' em no maximo 2 frases, contando a negociacao como ela foi (o que deu certo "
+          "e onde travou), citando dia da semana e horario que aparecem na conversa. Nos casos de erro, a narrativa tem que bater "
+          "com os 'fatos_medidos'; se a conversa mostrar que nao foi erro, diga isso. (2) ate 3 PROPOSTAS de ajuste em como o Jarbas "
+          "escreve as sugestoes, cada uma apoiada em um caso real (caso_id) e sem contrariar as regras acima nem as 'regras_aprovadas'. "
+          "'hoje_o_jarbas' e 'passa_a' em linguagem simples, como se explicasse para o dono no celular. Se nao houver proposta boa, "
+          "devolva a lista vazia: proposta fraca e pior que nenhuma. (3) pauta do alinhamento: 1 caso real por vendedora, com o que "
+          "conversar. (4) o que funcionou, casos em que a vendedora foi melhor que o Jarbas e falhas do Jarbas, curtos. "
+          "NUNCA escreva contagens, porcentagens ou valores: os numeros ja vao prontos no relatorio. Use so datas e horarios da conversa. "
+          "Portugues do Brasil, direto. NUNCA use travessao.")
+
+def _montar_casos(N):
+    import calib_analise as _ca
+    convs, donos, leads = N["_convs"], N["_donos"], N["_leads"]
+    nv = lambda v: _c.NOME_V.get(v, "Equipe")
+    casos, usados = [], set()
+    for k, cs in N["_casos_erro"].items():
+        for c in cs:
+            c["id"] = "E%d" % (len(casos) + 1)
+            usados.add(c["fone"])
+            casos.append({"id": c["id"], "tipo": "erro: " + _ca.ERRO_TXT[k], "lead": c["nome"], "vendedora": nv(c["vendedora"]),
+                          "fatos_medidos": c["fatos"], "conversa_completa": _ca.conversa_txt(convs[c["fone"]])})
+    med = [s for s in N["sugs"] if s.get("resultado") and s.get("resposta_texto") and s.get("fone") in convs]
+    grupos = (("vendedora escreveu diferente do Jarbas e a lead respondeu",
+               [s for s in med if s.get("classe") == "diferente" and s["resultado"].get("respondeu")], 4),
+              ("vendedora seguiu o Jarbas e a lead sumiu",
+               [s for s in med if s.get("classe") in ("igual", "ajustou") and not s["resultado"].get("respondeu")], 3),
+              ("lead sumiu depois da resposta", [s for s in med if not s["resultado"].get("respondeu")], 3))
+    for tipo, ss, lim in grupos:
+        n = 0
+        for s in ss:
+            f = s["fone"]
+            if f in usados or n >= lim:
+                continue
+            usados.add(f); n += 1
+            casos.append({"id": "A%d" % (len(casos) + 1), "tipo": tipo, "lead": (leads.get(f) or {}).get("nome") or s.get("nome"),
+                          "vendedora": nv(donos.get(f)), "momento": _ca.quando(_c._parse(s.get("last_date"))) if s.get("last_date") else None,
+                          "sugestao_do_jarbas": s.get("texto"), "resposta_da_vendedora": s.get("resposta_texto"),
+                          "conversa_completa": _ca.conversa_txt(convs[f])})
+    return casos
+
+def _regras_aprovadas():
+    try:
+        import jarbas as _jb
+        t = _jb._cerebro()
+        i = t.find("## Ajustes aprovados pelo gestor")
+        return t[i:] if i >= 0 else ""
+    except Exception:
+        return ""
+
+def _fatos_txt(k, f):
+    """Plano B, se a IA falhar: descreve o caso so com os fatos medidos."""
+    if k in ("sem_retomada", "cobertura"):
+        import calib_analise as _ca
+        t = _ca.quando(_c._parse(f["parou_em"]))
+        d1 = dt.date.fromisoformat(f["dia_seguinte"]).strftime("%d/%m")
+        s = "parou de responder %s; tentativas no mesmo dia: %d; no dia %s: %d mensagens%s." % (
+            t, f.get("tentativas_mesmo_dia", 0), d1, f.get("tentativas_dia_seguinte", 0), ", com áudio" if f.get("audio_dia_seguinte") else ", sem áudio nem ligação")
+        if k == "cobertura":
+            s += " %s não trabalhou nesse dia e %s não assumiu." % (_c.NOME_V.get(f["ausente"]), _c.NOME_V.get(f["presente"]))
+        return s
+    return "respondeu à qualificação e não recebeu convite para a Avaliação com 2 horários."
+
+def decisoes(N, Q):
+    import calib_analise as _ca
+    narr = {c.get("id"): c.get("o_que_aconteceu") for c in (Q.get("casos") or []) if isinstance(c, dict)}
+    out = []
+    for e in N["erros"][:3]:
+        k = e["k"]
+        tit, acao = _ca.DECISAO[k]
+        pv = " · ".join("%s %d" % (_c.NOME_V.get(v, "outra pessoa"), n) for v, n in sorted(e["por_v"].items(), key=lambda x: -x[1]))
+        L = ["*%s:* %s" % (tit, acao), "Nesta semana: %d %s (%s)%s." % (
+            e["leads"], "lead" if e["leads"] == 1 else "leads", pv,
+            ("; %d %s no CE%s" % (e["perdidos"], "perdida" if e["perdidos"] == 1 else "perdidas", (", " + _r(e["valor"]) + " em orçamentos") if e["valor"] else "")) if e["perdidos"] else "")]
+        for c in (N["_casos_erro"].get(k) or [])[:2]:
+            quem = _c.NOME_V.get(c["responsavel"], "Equipe")
+            L.append("Ex.: *%s* (%s): %s" % (c["nome"], quem, narr.get(c.get("id")) or _fatos_txt(k, c["fatos"])))
+        out.append("\n".join(L))
+    return out
 
 def resumo(ini_d=None, fim_d=None, enviar=False, previa=False):
     hoje = _c._sp_now().date()
@@ -1004,16 +1069,16 @@ def resumo(ini_d=None, fim_d=None, enviar=False, previa=False):
         ant_doc = _db().collection(COLL_RES).document((ini_d - dt.timedelta(days=7)).isoformat()).get().to_dict() or {}
         ant = ant_doc.get("numeros") or {}
         Q = {}
+        payload = {}
         try:
             import anthropic
-            cli = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=1, timeout=120)
-            payload = {"periodo": [ini_d.isoformat(), fim_d.isoformat()], "total_sugestoes": N["total"],
-                       "classes": dict(N["classe"]), "grupos": N["grupos"], "erros_x_resultado": N["erros"][:8],
-                       "situacao_hoje_dos_leads": dict(N["situacao"]), "casos": _casos(N["sugs"])}
+            cli = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=1, timeout=300)
+            payload = {"periodo": [ini_d.isoformat(), fim_d.isoformat()], "regras_aprovadas": _regras_aprovadas(),
+                       "casos": _montar_casos(N)}
             msg = cli.messages.create(model=MODELO, max_tokens=20000, system=_SYS_Q,
                                       tools=[{"name": "resumo", "description": "Registra o resumo.", "input_schema": _SCH_Q}],
                                       tool_choice={"type": "auto"},
-                                      messages=[{"role": "user", "content": json.dumps(payload, ensure_ascii=False, default=str)[:150000]
+                                      messages=[{"role": "user", "content": json.dumps(payload, ensure_ascii=False, default=str)[:260000]
                                                  + "\n\nResponda usando a ferramenta 'resumo'."}])
             for b in msg.content:
                 if getattr(b, "type", None) == "tool_use":
@@ -1028,17 +1093,21 @@ def resumo(ini_d=None, fim_d=None, enviar=False, previa=False):
             N["custo_semana_usd"] = round(N["custo_semana_usd"] + _custo(getattr(msg, "usage", None)), 2)
         except Exception as e:
             Q = {"erro": repr(e)[:140]}
-        # forca da proposta: confirmado so com >= 15 casos e a mesma direcao na semana anterior
+        # proposta so entra se apoiada num caso real que a IA recebeu (conversa completa)
+        ids = {c.get("id"): c for c in (payload.get("casos") or [])} if Q and not Q.get("erro") else {}
         props = []
         for p in (Q.get("propostas") or [])[:3]:
             p = dict(p)
-            mesma = any(_c._norm_txt(p.get("titulo"))[:25] == _c._norm_txt(x.get("titulo"))[:25] for x in (ant_doc.get("propostas") or []))
-            p["forca"] = "confirmado" if (int(p.get("evidencia_n") or 0) >= 15 and mesma) else "sinal fraco"
-            p["status"] = "pendente"
+            cs = ids.get(p.get("caso_id"))
+            if not cs:
+                continue
+            p.update({"o_que_muda": p.get("passa_a"), "antes": p.get("hoje_o_jarbas"), "depois": p.get("passa_a"),
+                      "caso_lead": cs.get("lead"), "caso_vendedora": cs.get("vendedora"), "status": "pendente"})
             props.append(p)
+        N["decisoes_txt"] = decisoes(N, Q)
         texto = formatar(ini_d, fim_d, N, Q, props, ant, previa)
         doc = {"semana": ini_d.isoformat(), "fim": fim_d.isoformat(), "gerado_em": _c._iso(), "previa": previa,
-               "numeros": {k: (dict(v) if isinstance(v, Counter) else v) for k, v in N.items() if k != "sugs"},
+               "numeros": {k: (dict(v) if isinstance(v, Counter) else v) for k, v in N.items() if k != "sugs" and not k.startswith("_")},
                "qualitativo": {k: v for k, v in Q.items() if k != "propostas"}, "propostas": props, "texto": texto}
         _db().collection(COLL_RES).document(ini_d.isoformat()).set(json.loads(json.dumps(doc, default=str)))
         ST["resumo"].update({"ultimo": _c._iso(), "erro": Q.get("erro"), "semana": ini_d.isoformat(), "n": N["total"]})
@@ -1074,58 +1143,46 @@ def partes(texto, lim=3500):
     return out
 
 def formatar(ini_d, fim_d, N, Q, props, ant, previa):
-    L = ["*IDM · Calibração do Jarbas · %s a %s*%s" % (ini_d.strftime("%d/%m"), fim_d.strftime("%d/%m"), " (PRÉVIA)" if previa else "")]
-    if previa:
-        L.append("_Esta é a prévia completa (as das 20h23 e 21h16 saíram sem a parte escrita). Sugestões recriadas pelo Jarbas para esta semana; o uso do termômetro só é medido desde 28/11._")
-    if Q.get("decisoes"):
-        L += ["", "🎯 *DECISÕES DA SEMANA*"] + ["%d. %s" % (i + 1, d) for i, d in enumerate(Q["decisoes"][:3])]
+    """v4 (29/11): decisoes com numero medido e caso real; linguagem simples; cabe no celular."""
+    L = ["*IDM · Semana de %s a %s · Jarbas e vendas*%s" % (ini_d.strftime("%d/%m"), fim_d.strftime("%d/%m"), " (PRÉVIA)" if previa else "")]
+    dec = N.get("decisoes_txt") or []
+    if dec:
+        L += ["", "🎯 *DECISÕES DA SEMANA*"]
+        for i, d in enumerate(dec):
+            L += ["", "%d. %s" % (i + 1, d)]
+    else:
+        L += ["", "🎯 Nenhum erro de processo medido nesta semana."]
     L += ["", "📊 *NÚMEROS*"]
     a_tot = ant.get("total")
-    L.append("• Vezes da lead analisadas: %d%s" % (N["total"], _seta(N["total"], a_tot)))
-    cl = N["classe"]; cv = N.get("classe_vivo") or {}
-    resp = sum(cl.get(k, 0) for k in ("igual", "ajustou", "diferente", "audio"))
-    if sum(cv.get(k, 0) for k in ("igual", "ajustou", "diferente", "audio")):
-        L.append("• Resposta x sugestão que ela viu: igual %d · ajustou %d · diferente %d · áudio %d" % (
-            cv.get("igual", 0), cv.get("ajustou", 0), cv.get("diferente", 0), cv.get("audio", 0)))
-    L.append("• Respondidas pela equipe: %d · sem resposta em 24h: %d" % (resp, cl.get("sem_envio", 0)))
+    L.append("• Momentos em que a lead esperava resposta: %d%s" % (N["total"], _seta(N["total"], a_tot)))
     for v, P in sorted(N["por_v"].items()):
         u = ""
         if P["ao_vivo"]:
-            u = " · abriu o termômetro %d%% · copiou %d%%" % (_pct(P["abriu"] + P["copiou"], P["ao_vivo"]), _pct(P["copiou"], P["ao_vivo"]))
-        L.append("• %s: %d respostas%s" % (_c.NOME_V.get(v, v), P["respostas"], u))
+            u = " · abriu o termômetro em %d%% · copiou em %d%%" % (_pct(P["abriu"] + P["copiou"], P["ao_vivo"]), _pct(P["copiou"], P["ao_vivo"]))
+        L.append("• %s respondeu %d%s" % (_c.NOME_V.get(v, v), P["respostas"], u))
     g = N["grupos"]
     if g:
-        L.append("• Lead respondeu em 72h quando a mensagem da vendedora foi: " + " · ".join(
-            "%s %d%% (%d)" % (k, x["pct_respondeu"], x["medidos"]) for k, x in g.items() if x["medidos"]))
+        L.append("• A lead voltou a responder em até 3 dias quando a resposta foi: " + " · ".join(
+            "%s %d%% (de %d)" % (k, x["pct_respondeu"], x["medidos"]) for k, x in g.items() if x["medidos"]))
     s = N["situacao"]
     if s:
-        L.append("• Leads da semana hoje: agendaram %d · ganhas %d · em andamento %d · perdidas %d" % (
+        L.append("• Leads da semana hoje no CE: agendaram %d · compraram %d · em andamento %d · perdidas %d" % (
             s.get("agendou", 0), s.get("ganho", 0), s.get("andamento", 0) + s.get("sem_oportunidade", 0), s.get("perdido", 0)))
-    er = [e for e in N["erros"] if e["perdidos"]][:3]
-    if er:
-        L += ["", "💸 *ERROS QUE MAIS CUSTARAM LEADS*"]
-        for e in er:
-            pv = " · ".join("%s %d" % (_c.NOME_V.get(k, k), n) for k, n in (e.get("por_v") or {}).items())
-            L.append("• %s: %d de %d leads esfriaram ou foram perdidas%s%s" % (
-                e["txt"], e["perdidos"], e["leads"], (", %s em orçamentos abertos" % _r(e["valor"])) if e["valor"] else "",
-                (" (%s)" % pv) if pv else ""))
-    for tit, k in (("✅ *O QUE FUNCIONOU*", "funcionou"), ("❌ *O QUE NÃO FUNCIONOU*", "nao_funcionou"),
-                   ("👩 *VENDEDORA MELHOR QUE O JARBAS*", "vendedora_melhor"), ("🤖 *FALHAS DO JARBAS*", "falhas_jarbas")):
+    for tit, k in (("✅ *O QUE FUNCIONOU*", "funcionou"), ("👩 *VENDEDORA MELHOR QUE O JARBAS*", "vendedora_melhor"),
+                   ("🤖 *ONDE O JARBAS ERROU*", "falhas_jarbas")):
         if Q.get(k):
-            L += ["", tit] + ["• " + x for x in Q[k][:4]]
-    if props:
-        L += ["", "🧠 *PROPOSTAS PARA O CÉREBRO* (%s)" % ("só para leitura nesta prévia" if previa else "uma por vez nas próximas mensagens")]
-        for i, p in enumerate(props):
-            L.append("%d. *%s* (%s, %d casos)" % (i + 1, p.get("titulo"), p["forca"], int(p.get("evidencia_n") or 0)))
-            L.append("   Muda: %s" % p.get("o_que_muda"))
+            L += ["", tit] + ["• " + x for x in Q[k][:3]]
     pa = Q.get("pauta") or {}
     if pa:
         L += ["", "🗓️ *PAUTA DO ALINHAMENTO*"] + ["• %s: %s" % (_c.NOME_V.get(k, k), v) for k, v in pa.items() if v]
+    if props:
+        L += ["", "🧠 *%d %s PARA O CÉREBRO DO JARBAS*" % (len(props), "PROPOSTA" if len(props) == 1 else "PROPOSTAS"),
+              "Chegam uma por vez nas próximas mensagens, com o caso real que motivou cada uma."]
     au = N.get("audios") or {}
-    L += ["", "🎙️ Áudios na semana: %d (sem transcrição: %d)" % (au.get("total", 0), au.get("sem_transcricao", 0)),
-          "💰 Custo de IA da semana: US$ %.2f" % N.get("custo_semana_usd", 0)]
+    L += ["", "_Áudios da semana: %d (sem transcrição: %d) · custo de IA: US$ %.2f_" % (
+        au.get("total", 0), au.get("sem_transcricao", 0), N.get("custo_semana_usd", 0))]
     if Q.get("erro"):
-        L.append("⚠️ Parte escrita falhou: %s" % Q["erro"][:80])
+        L.append("⚠️ A parte escrita falhou (%s); os casos acima foram descritos só pelos fatos medidos." % Q["erro"][:60])
     return _sem_travessao("\n".join(L))[:9000]
 
 
@@ -1238,6 +1295,59 @@ def _resumo_manual_job():
     ref.set({"r": json.loads(json.dumps(r, default=str)), "envio": json.loads(json.dumps(ST["resumo"].get("envio"), default=str)),
              "propostas_envio": json.loads(json.dumps(ST["resumo"].get("propostas_envio"), default=str)), "fim": _c._iso()}, merge=True)
 
+REGRA_AVALIACAO = ("Fechamento: o padrao e sempre conduzir para a Avaliacao com 2 horarios na mesma mensagem. Pedir entrada "
+                   "para garantir uma condicao so em situacao especial com prazo real (campanha com data, agenda limitada, "
+                   "reajuste anunciado), e o texto diz qual e o prazo. Dar preco quando a lead pede, depois de criado o interesse, e correto.")
+
+def aplicar_regra(texto, titulo, quem="Xandao (29/11, no chat)"):
+    """Grava uma regra decidida pelo dono direto no cerebro (nova versao), sem passar pela proposta semanal. Idempotente."""
+    import jarbas as _jb
+    db = _db()
+    atual = _jb._cerebro()
+    if texto in atual:
+        return {"ok": True, "ja_tinha": True, "versao": _jb.versao_ativa()}
+    n = len([d for d in db.collection("jarbas_cerebro").stream() if d.id != "ativo"]) + 2
+    nova = "v%d" % n
+    cab = "## Ajustes aprovados pelo gestor (calibração semanal)"
+    t = atual if cab in atual else atual.rstrip() + "\n\n" + cab
+    t += "\n- %s" % texto
+    db.collection("jarbas_cerebro").document(nova).set({"texto": t, "criado_em": _c._iso(), "por": quem, "base": _jb.versao_ativa(),
+                                                        "ajuste": {"titulo": titulo, "texto_para_cerebro": texto}})
+    db.collection("jarbas_cerebro").document("ativo").set({"versao": nova, "em": _c._iso(), "por": quem})
+    _jb.recarregar_cerebro()
+    return {"ok": True, "versao": nova}
+
+def _refazer_v4_job():
+    """29/11: aplica as correcoes do Xandao e refaz o resumo da semana 23/11 SEM enviar. Ele valida no chat antes."""
+    ref = _db().collection(_c.COLL_EST).document("refazer_v4_29nov")
+    if (ref.get().to_dict() or {}).get("feito"):
+        return
+    ref.set({"feito": True, "inicio": _c._iso()}, merge=True)
+    time.sleep(60)
+    out = {}
+    try:
+        _db().collection(_c.COLL_EST).document("propostas_whats").set({"atual": None, "pausado": "refazer_v4"}, merge=True)
+        out["regra"] = aplicar_regra(REGRA_AVALIACAO, "Avaliação é o padrão; entrada só com prazo real")
+        ini, fim = dt.date(2026, 11, 23), dt.date(2026, 11, 29)
+        out["resumo"] = resumo(ini, fim, enviar=False, previa=False)
+        _db().collection(COLL_RES).document(ini.isoformat()).set({"enviado_manual": True, "aguardando_ok": True}, merge=True)
+        out["diag"] = ST["resumo"].get("diag")
+    except Exception as e:
+        import traceback
+        out["erro"] = repr(e)[:200]; out["tb"] = traceback.format_exc()[-1500:]
+    ref.set(json.loads(json.dumps(out, default=str)) | {"fim": _c._iso()}, merge=True)
+
+def enviar_semana(semana):
+    """Envia o resumo ja gerado + a 1a proposta, depois do OK do Xandao."""
+    import diario as _d
+    doc = _db().collection(COLL_RES).document(semana).get().to_dict() or {}
+    oks = [_d.enviar(t) for t in partes(doc.get("texto") or "")]
+    r = {"partes": len(oks), "ok": all(o.get("ok") for o in oks)}
+    if doc.get("propostas"):
+        r["propostas"] = enviar_propostas(semana)
+    _db().collection(COLL_RES).document(semana).set({"aguardando_ok": False, "enviado_em": _c._iso()}, merge=True)
+    return r
+
 def iniciar(sched):
     if sched is None or os.environ.get("CALIB_SEMANA_ON", "1") == "0":
         return
@@ -1251,6 +1361,7 @@ def iniciar(sched):
         print("[calib-semana] hook respostas:", repr(e)[:100], flush=True)
     threading.Thread(target=_regen_job, daemon=True).start()
     threading.Thread(target=_resumo_manual_job, daemon=True).start()
+    threading.Thread(target=_refazer_v4_job, daemon=True).start()
     if os.environ.get("CALIB_RESGATE_AUDIO_ON", "1") != "0":
         threading.Thread(target=_resgate_job, daemon=True).start()
     if os.environ.get("CALIB_PREVIA_ON", "1") != "0":

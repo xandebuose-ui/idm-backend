@@ -1838,6 +1838,29 @@ def _exemplos_erro(k, n):
                     "resumo_ia": str(ia.get("resumo") or ia.get("diagnostico") or "")[:400], "orcamentos": orc, "msgs": msgs[-25:]})
     return {"k": k, "total_com_erro": tot, "exemplos": out}
 
+def _tok_ok(t):
+    import hashlib as _h
+    if _h.sha256((t or "").encode()).hexdigest() != "d8eb5d0e31d21322561a05213a2986ffd0a9ec3c6cef679ee9e36ee93428d52c":
+        raise HTTPException(status_code=404)
+
+@app.get("/calibracao/semana_texto")
+def calibracao_semana_texto(t: str = "", semana: str = "2026-11-23"):
+    """29/11: texto do resumo e das propostas como vao chegar no WhatsApp (para validar antes de enviar)."""
+    _tok_ok(t)
+    import calib_semana as _cs
+    db = _fw._get_db()
+    doc = db.collection("jarbas_calibracao").document(semana).get().to_dict() or {}
+    props = doc.get("propostas") or []
+    est = db.collection("calib_estado").document("refazer_v4_29nov").get().to_dict() or {}
+    return {"job": est, "texto": doc.get("texto"), "propostas": [_cs.texto_proposta(semana, props, i) for i in range(len(props))],
+            "erros": (doc.get("numeros") or {}).get("erros")}
+
+@app.post("/calibracao/enviar_semana")
+def calibracao_enviar_semana(t: str = "", semana: str = "2026-11-23"):
+    _tok_ok(t)
+    import calib_semana as _cs
+    return _cs.enviar_semana(semana)
+
 @app.get("/calibracao/status")
 def calibracao_status():
     """27/11: estado da calibracao do Jarbas (so contagens, sem PII)."""

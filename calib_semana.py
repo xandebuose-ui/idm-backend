@@ -733,26 +733,44 @@ def custo_erros():
 
 
 # ================================================================ propostas pelo WhatsApp (29/11, pedido do Xandao)
-_RX_DEC = re.compile(r"^\s*(aprovar|aprovo|aprova|recusar|recuso|recusa)\s+([\d\s,e]+)\s*$", re.I)
+# Uma proposta por vez, sem numeros: ele responde SIM/NAO (ou APROVAR/RECUSAR, APROVADO/RECUSADO, S/N),
+# recebe a confirmacao do que foi decidido e so entao chega a proxima.
+_RX_SIM = re.compile(r"^\s*(aprovar|aprovado|aprovada|aprovo|aprova|sim|s)\s*[.!]*\s*$", re.I)
+_RX_NAO = re.compile(r"^\s*(recusar|recusado|recusada|recuso|recusa|n[aã]o|n)\s*[.!]*\s*$", re.I)
 
-def texto_propostas(semana, props):
-    pend = [(i, p) for i, p in enumerate(props) if p.get("status") not in ("aprovada", "recusada")]
-    if not pend:
-        return None
-    L = ["🧠 *Propostas para o cérebro do Jarbas* (semana de %s)" % dt.date.fromisoformat(semana).strftime("%d/%m")]
-    for i, p in pend:
-        L += ["", "*%d. %s* (%s, %d casos)" % (i + 1, p.get("titulo"), p.get("forca", "sinal fraco"), int(p.get("evidencia_n") or 0)),
-              "Muda: %s" % (p.get("o_que_muda") or "")]
-        if p.get("antes"):
-            L.append("Antes: %s" % p["antes"])
-        if p.get("depois"):
-            L.append("Depois: %s" % p["depois"])
-    L += ["", "Para decidir, responda aqui:", "*APROVAR 1* ou *RECUSAR 1*", "(vale mais de uma: APROVAR 1 2 · RECUSAR 3)",
-          "_Aprovar cria uma nova versão do cérebro. Dá para voltar a qualquer momento na aba Calibração._"]
+def _pendentes(props):
+    return [(i, p) for i, p in enumerate(props) if p.get("status") not in ("aprovada", "recusada")]
+
+def texto_proposta(semana, props, i):
+    p = props[i]
+    pend = _pendentes(props)
+    pos = [k for k, _ in pend].index(i) + 1 if i in [k for k, _ in pend] else 1
+    L = ["🧠 *Proposta para o cérebro do Jarbas* (%d de %d pendentes · semana de %s)" % (
+            pos, len(pend), dt.date.fromisoformat(semana).strftime("%d/%m")), "",
+         "*%s* (%s, %d casos)" % (p.get("titulo"), p.get("forca", "sinal fraco"), int(p.get("evidencia_n") or 0)),
+         "Muda: %s" % (p.get("o_que_muda") or "")]
+    if p.get("antes"):
+        L.append("Antes: %s" % p["antes"])
+    if p.get("depois"):
+        L.append("Depois: %s" % p["depois"])
+    L += ["", "Responda *SIM* para aprovar ou *NÃO* para recusar.",
+          "_Também vale: aprovar, recusar, aprovado, recusado, S ou N. Dá para voltar atrás na aba Calibração._"]
     return _sem_travessao("\n".join(L))
 
-def enviar_propostas(semana=None):
+def _enviar_proxima(semana, props):
     import diario as _d
+    db = _db()
+    pend = _pendentes(props)
+    est = db.collection(_c.COLL_EST).document("propostas_whats")
+    if not pend:
+        est.set({"semana": semana, "atual": None}, merge=True)
+        return None
+    i = pend[0][0]
+    oks = [_d.enviar(t) for t in partes(texto_proposta(semana, props, i))]
+    est.set({"semana": semana, "atual": i, "enviado_em": _c._iso()}, merge=True)
+    return {"ok": all(o.get("ok") for o in oks), "indice": i}
+
+def enviar_propostas(semana=None):
     db = _db()
     if not semana:
         docs = sorted(db.collection(COLL_RES).stream(), key=lambda d: d.id, reverse=True)
@@ -760,49 +778,55 @@ def enviar_propostas(semana=None):
             return {"ok": False, "erro": "sem resumo"}
         semana = docs[0].id
     doc = db.collection(COLL_RES).document(semana).get().to_dict() or {}
-    txt = texto_propostas(semana, doc.get("propostas") or [])
-    if not txt:
-        return {"ok": True, "nada": "sem propostas pendentes"}
-    oks = [_d.enviar(t) for t in partes(txt)]
-    db.collection(_c.COLL_EST).document("propostas_whats").set({"semana": semana, "enviado_em": _c._iso()}, merge=True)
-    return {"ok": all(o.get("ok") for o in oks), "partes": len(oks)}
+    r = _enviar_proxima(semana, doc.get("propostas") or [])
+    return r or {"ok": True, "nada": "sem propostas pendentes"}
 
 def hook_respostas(ccs):
-    """Le as respostas do Xandao no WhatsApp (APROVAR n / RECUSAR n) e aplica na semana mais recente."""
+    """Le a resposta do Xandao no WhatsApp e aplica na proposta que esta aguardando. Confirma e manda a proxima."""
     try:
         import diario as _d, motor_cruzamento as _cruz
         alvo = _d._norm(_d.DIARIO_FONE)
-        conv = None
-        for c in ccs or []:
-            ct = c.get("contact") or {}
-            if _cruz._fone(ct.get("phone") or c.get("identifier")) == alvo:
-                conv = c; break
-        if not conv:
+        if not any(_cruz._fone((c.get("contact") or {}).get("phone") or c.get("identifier")) == alvo for c in (ccs or [])):
             return
         db = _db()
         est_ref = db.collection(_c.COLL_EST).document("propostas_whats")
         est = est_ref.get().to_dict() or {}
-        if not est.get("enviado_em"):
+        if est.get("atual") is None or not est.get("enviado_em"):
             return
         desde = max(est.get("ultimo_lido") or "", est["enviado_em"])
-        ms = [m for m in _c._msgs_fone(alvo, _c._parse(desde) - dt.timedelta(seconds=1)) if m.get("de") == "lead"]
-        ms = [m for m in ms if _c._iso(m["_t"]) > desde]
+        ms = [m for m in _c._msgs_fone(alvo, _c._parse(desde) - dt.timedelta(seconds=1))
+              if m.get("de") == "lead" and _c._iso(m["_t"]) > desde]
         if not ms:
             return
+        est_ref.set({"ultimo_lido": _c._iso(ms[-1]["_t"])}, merge=True)
         semana = est.get("semana")
         for m in ms:
-            g = _RX_DEC.match((m.get("texto") or "").strip())
-            if not g:
+            txt = (m.get("texto") or "").strip()
+            acao = "aprovar" if _RX_SIM.match(txt) else ("recusar" if _RX_NAO.match(txt) else None)
+            if not acao:
                 continue
-            acao = "aprovar" if g.group(1).lower().startswith("aprov") else "recusar"
-            nums = [int(x) for x in re.findall(r"\d+", g.group(2))]
-            res = []
-            for n in nums:
-                r = decidir(semana, n - 1, acao, "Xandão (WhatsApp)")
-                res.append("%d: %s" % (n, ("✅ aprovada" + (" (nova versão %s)" % r["versao"] if r.get("versao") else "")) if r.get("ok") and acao == "aprovar"
-                                        else "❌ recusada" if r.get("ok") else "⚠️ " + str(r.get("erro"))))
-            _d.enviar("🧠 Jarbas: anotado.\n" + "\n".join(res))
-        est_ref.set({"ultimo_lido": _c._iso(ms[-1]["_t"])}, merge=True)
+            i = est.get("atual")
+            doc = db.collection(COLL_RES).document(semana).get().to_dict() or {}
+            props = doc.get("propostas") or []
+            if i is None or not (0 <= i < len(props)):
+                return
+            titulo = props[i].get("titulo")
+            r = decidir(semana, i, acao, "Xandão (WhatsApp)")
+            if r.get("ok") and acao == "aprovar":
+                conf = "✅ *Aprovada:* %s\nO Jarbas passa a usar a versão %s do cérebro em até 5 minutos." % (titulo, r.get("versao"))
+            elif r.get("ok"):
+                conf = "❌ *Recusada:* %s\nO cérebro do Jarbas não muda." % titulo
+            else:
+                conf = "⚠️ Não consegui registrar a decisão sobre \"%s\": %s" % (titulo, r.get("erro"))
+            props = (db.collection(COLL_RES).document(semana).get().to_dict() or {}).get("propostas") or []
+            pend = _pendentes(props)
+            conf += "\n\n" + ("Próxima proposta abaixo." if pend else "Todas as propostas da semana foram decididas. 👍")
+            _d.enviar(_sem_travessao(conf))
+            r2 = _enviar_proxima(semana, props)
+            if not r2:
+                return
+            est = est_ref.get().to_dict() or {}
+            break                                   # uma decisao por resposta; a proxima vem na mensagem seguinte
     except Exception as e:
         ST.setdefault("respostas_whats", {})["erro"] = repr(e)[:140]
 
@@ -1090,7 +1114,7 @@ def formatar(ini_d, fim_d, N, Q, props, ant, previa):
         if Q.get(k):
             L += ["", tit] + ["• " + x for x in Q[k][:4]]
     if props:
-        L += ["", "🧠 *PROPOSTAS PARA O CÉREBRO* (%s)" % ("só para leitura nesta prévia" if previa else "detalhes e decisão na próxima mensagem")]
+        L += ["", "🧠 *PROPOSTAS PARA O CÉREBRO* (%s)" % ("só para leitura nesta prévia" if previa else "uma por vez nas próximas mensagens")]
         for i, p in enumerate(props):
             L.append("%d. *%s* (%s, %d casos)" % (i + 1, p.get("titulo"), p["forca"], int(p.get("evidencia_n") or 0)))
             L.append("   Muda: %s" % p.get("o_que_muda"))

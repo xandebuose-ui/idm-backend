@@ -126,6 +126,10 @@ async def webhook_financeiro(request: Request, k: str = ""):
     mid = re.sub(r"[^A-Za-z0-9_-]", "", str(p.get("msg_id") or ""))[:80]
     if not mid:
         raise HTTPException(status_code=422, detail="msg_id obrigatorio")
+    # e-mail enviado por uma das proprias contas da empresa (ex.: copia da nossa proposta a Provincia
+    # caindo na caixa da Dayane) nao e alerta: ignora (29/11, alarme falso)
+    if re.search(r"(dmmasterclinic|dradayanemafra)@gmail\.com", (p.get("de") or "").lower()):
+        return {"ok": True, "ignorado": "remetente interno"}
     anexos = []
     for a in (p.get("anexos") or [])[:5]:
         b64 = a.get("b64") or ""

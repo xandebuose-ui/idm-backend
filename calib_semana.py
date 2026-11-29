@@ -732,6 +732,81 @@ def custo_erros():
     return out
 
 
+# ================================================================ propostas pelo WhatsApp (29/11, pedido do Xandao)
+_RX_DEC = re.compile(r"^\s*(aprovar|aprovo|aprova|recusar|recuso|recusa)\s+([\d\s,e]+)\s*$", re.I)
+
+def texto_propostas(semana, props):
+    pend = [(i, p) for i, p in enumerate(props) if p.get("status") not in ("aprovada", "recusada")]
+    if not pend:
+        return None
+    L = ["🧠 *Propostas para o cérebro do Jarbas* (semana de %s)" % dt.date.fromisoformat(semana).strftime("%d/%m")]
+    for i, p in pend:
+        L += ["", "*%d. %s* (%s, %d casos)" % (i + 1, p.get("titulo"), p.get("forca", "sinal fraco"), int(p.get("evidencia_n") or 0)),
+              "Muda: %s" % (p.get("o_que_muda") or "")]
+        if p.get("antes"):
+            L.append("Antes: %s" % p["antes"])
+        if p.get("depois"):
+            L.append("Depois: %s" % p["depois"])
+    L += ["", "Para decidir, responda aqui:", "*APROVAR 1* ou *RECUSAR 1*", "(vale mais de uma: APROVAR 1 2 · RECUSAR 3)",
+          "_Aprovar cria uma nova versão do cérebro. Dá para voltar a qualquer momento na aba Calibração._"]
+    return _sem_travessao("\n".join(L))
+
+def enviar_propostas(semana=None):
+    import diario as _d
+    db = _db()
+    if not semana:
+        docs = sorted(db.collection(COLL_RES).stream(), key=lambda d: d.id, reverse=True)
+        if not docs:
+            return {"ok": False, "erro": "sem resumo"}
+        semana = docs[0].id
+    doc = db.collection(COLL_RES).document(semana).get().to_dict() or {}
+    txt = texto_propostas(semana, doc.get("propostas") or [])
+    if not txt:
+        return {"ok": True, "nada": "sem propostas pendentes"}
+    oks = [_d.enviar(t) for t in partes(txt)]
+    db.collection(_c.COLL_EST).document("propostas_whats").set({"semana": semana, "enviado_em": _c._iso()}, merge=True)
+    return {"ok": all(o.get("ok") for o in oks), "partes": len(oks)}
+
+def hook_respostas(ccs):
+    """Le as respostas do Xandao no WhatsApp (APROVAR n / RECUSAR n) e aplica na semana mais recente."""
+    try:
+        import diario as _d, motor_cruzamento as _cruz
+        alvo = _d._norm(_d.DIARIO_FONE)
+        conv = None
+        for c in ccs or []:
+            ct = c.get("contact") or {}
+            if _cruz._fone(ct.get("phone") or c.get("identifier")) == alvo:
+                conv = c; break
+        if not conv:
+            return
+        db = _db()
+        est_ref = db.collection(_c.COLL_EST).document("propostas_whats")
+        est = est_ref.get().to_dict() or {}
+        if not est.get("enviado_em"):
+            return
+        desde = max(est.get("ultimo_lido") or "", est["enviado_em"])
+        ms = [m for m in _c._msgs_fone(alvo, _c._parse(desde) - dt.timedelta(seconds=1)) if m.get("de") == "lead"]
+        ms = [m for m in ms if _c._iso(m["_t"]) > desde]
+        if not ms:
+            return
+        semana = est.get("semana")
+        for m in ms:
+            g = _RX_DEC.match((m.get("texto") or "").strip())
+            if not g:
+                continue
+            acao = "aprovar" if g.group(1).lower().startswith("aprov") else "recusar"
+            nums = [int(x) for x in re.findall(r"\d+", g.group(2))]
+            res = []
+            for n in nums:
+                r = decidir(semana, n - 1, acao, "Xandão (WhatsApp)")
+                res.append("%d: %s" % (n, ("✅ aprovada" + (" (nova versão %s)" % r["versao"] if r.get("versao") else "")) if r.get("ok") and acao == "aprovar"
+                                        else "❌ recusada" if r.get("ok") else "⚠️ " + str(r.get("erro"))))
+            _d.enviar("🧠 Jarbas: anotado.\n" + "\n".join(res))
+        est_ref.set({"ultimo_lido": _c._iso(ms[-1]["_t"])}, merge=True)
+    except Exception as e:
+        ST.setdefault("respostas_whats", {})["erro"] = repr(e)[:140]
+
+
 # ================================================================ resumo semanal
 ERRO_TXT = {"p_preco": "Preço fechado antes da Avaliação", "p_avaliacao": "Sem convite para Avaliação com 2 horários",
             "p_outra_coisa": "Ofereceu outra coisa no lugar da Avaliação", "p_cidade": "Não perguntou cidade ou bairro",
@@ -951,6 +1026,11 @@ def resumo(ini_d=None, fim_d=None, enviar=False, previa=False):
             oks = [_d.enviar(t) for t in partes(texto)]
             ST["resumo"]["envio"] = {"ok": all(o.get("ok") for o in oks), "partes": len(oks),
                                      "erro": next((o.get("erro") for o in oks if not o.get("ok")), None)}
+            if props and not previa:
+                try:
+                    ST["resumo"]["propostas_envio"] = enviar_propostas(ini_d.isoformat())
+                except Exception as _ep:
+                    ST["resumo"]["propostas_envio"] = {"erro": repr(_ep)[:100]}
         return {"ok": True, "semana": ini_d.isoformat(), "n": N["total"]}
     except Exception as e:
         ST["resumo"]["erro"] = repr(e)[:160]
@@ -1010,7 +1090,7 @@ def formatar(ini_d, fim_d, N, Q, props, ant, previa):
         if Q.get(k):
             L += ["", tit] + ["• " + x for x in Q[k][:4]]
     if props:
-        L += ["", "🧠 *PROPOSTAS PARA O CÉREBRO* (%s)" % ("só para leitura nesta prévia" if previa else "aprovar na aba Calibração")]
+        L += ["", "🧠 *PROPOSTAS PARA O CÉREBRO* (%s)" % ("só para leitura nesta prévia" if previa else "detalhes e decisão na próxima mensagem")]
         for i, p in enumerate(props):
             L.append("%d. *%s* (%s, %d casos)" % (i + 1, p.get("titulo"), p["forca"], int(p.get("evidencia_n") or 0)))
             L.append("   Muda: %s" % p.get("o_que_muda"))
@@ -1118,6 +1198,12 @@ def iniciar(sched):
         return
     sched.add_job(_semanal, "cron", day_of_week="mon", hour=7, minute=0, max_instances=1)
     sched.add_job(backfill_lote_coletar, "interval", minutes=20, max_instances=1, coalesce=True)
+    try:
+        import coletor as _col
+        if hook_respostas not in _col.NOVIDADE_HOOKS:
+            _col.NOVIDADE_HOOKS.append(hook_respostas)
+    except Exception as e:
+        print("[calib-semana] hook respostas:", repr(e)[:100], flush=True)
     threading.Thread(target=_regen_job, daemon=True).start()
     if os.environ.get("CALIB_RESGATE_AUDIO_ON", "1") != "0":
         threading.Thread(target=_resgate_job, daemon=True).start()

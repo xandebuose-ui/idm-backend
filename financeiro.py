@@ -526,42 +526,49 @@ _GRUPOS = [("negativacao", "Negativações (Serasa, SPC, Boa Vista, Quod)"), ("j
            ("outro", "Acessos, sistemas e outros")]
 _CONTA_CURTA = {"dmmasterclinic": "DM", "dradayanemafra": "Dayane"}
 
+_CONTAS_ORDEM = [("dmmasterclinic", "📧 *dmmasterclinic@gmail.com*"), ("dradayanemafra", "📧 *dradayanemafra@gmail.com*")]
+
 def montar_resumo_emails(horas=24):
+    """Separado por conta de e-mail (pedido 29/11) e, dentro de cada conta, por assunto."""
     hoje = _agora_sp().date()
     desde = (dt.datetime.utcnow() - dt.timedelta(hours=horas)).isoformat()
     db = _fw._get_db()
     emails = [e.to_dict() for e in db.collection(COLL).where("processado_em", ">=", desde).limit(300).stream()]
-    golpes, por = 0, {}
+    golpes, por = {}, {}
     for e in emails:
         t = e.get("triagem") or {}
+        conta = (e.get("conta") or "outra").split("@")[0]
         if t.get("legitimidade") == "golpe":
-            golpes += 1
+            golpes[conta] = golpes.get(conta, 0) + 1
             continue
         if t.get("categoria") == "propaganda" or t.get("legitimidade") == "propaganda":
             continue
         if t.get("urgencia") == "ignorar" and t.get("categoria") not in URGENTES:
             continue
-        por.setdefault(t.get("categoria") or "outro", []).append((e, t))
+        por.setdefault(conta, {}).setdefault(t.get("categoria") or "outro", []).append((e, t))
     partes = ["📬 *E-mails relevantes · %s (últimas %dh)*" % (hoje.strftime("%d/%m"), horas)]
-    for cat, titulo in _GRUPOS:
-        itens = por.get(cat) or []
-        if not itens:
-            continue
-        s = "*%s (%d):*" % (titulo, len(itens))
-        for e, t in sorted(itens, key=lambda x: x[0].get("data") or "")[:12]:
-            conta = _CONTA_CURTA.get((e.get("conta") or "").split("@")[0], e.get("conta") or "")
-            if cat == "negativacao":
-                ev = {"inclusao": "🔴 incluída", "exclusao": "🟢 excluída", "consulta": "🟡 consulta"}.get(t.get("credito_evento"), "⚠️")
-                s += "\n%s · %s%s · %s" % (ev, _linha_credor(t), (" · " + t["titular"]) if t.get("titular") else "", conta)
-            else:
-                s += "\n[%s] %s" % (conta, (t.get("resumo") or e.get("assunto") or "")[:110])
-        if len(itens) > 12:
-            s += "\n(+%d)" % (len(itens) - 12)
-        partes.append(s)
-    if len(partes) == 1:
-        partes.append("Nenhum e-mail relevante. Só propaganda ou nada novo.")
-    if golpes:
-        partes.append("*Golpes barrados:* %d" % golpes)
+    contas = [c for c, _ in _CONTAS_ORDEM] + [c for c in por if c not in dict(_CONTAS_ORDEM)]
+    for conta in contas:
+        cab = dict(_CONTAS_ORDEM).get(conta, "📧 *%s*" % conta)
+        cats = por.get(conta) or {}
+        blocos = []
+        for cat, titulo in _GRUPOS:
+            itens = cats.get(cat) or []
+            if not itens:
+                continue
+            s = "_%s (%d):_" % (titulo, len(itens))
+            for e, t in sorted(itens, key=lambda x: x[0].get("data") or "")[:10]:
+                if cat == "negativacao":
+                    ev = {"inclusao": "🔴 incluída", "exclusao": "🟢 excluída", "consulta": "🟡 consulta"}.get(t.get("credito_evento"), "⚠️")
+                    s += "\n%s · %s%s" % (ev, _linha_credor(t), (" · " + t["titular"]) if t.get("titular") else "")
+                else:
+                    s += "\n• %s" % (t.get("resumo") or e.get("assunto") or "")[:110]
+            if len(itens) > 10:
+                s += "\n(+%d)" % (len(itens) - 10)
+            blocos.append(s)
+        if golpes.get(conta):
+            blocos.append("_Golpes barrados:_ %d" % golpes[conta])
+        partes.append(cab + "\n" + ("\n\n".join(blocos) if blocos else "Nada relevante."))
     return "\n\n".join(partes)
 
 def enviar_resumo():

@@ -1784,6 +1784,60 @@ def _audios_por_quem(dias=30):
                 c["%s|%s|%s" % (x.get("de"), "com_texto" if tem else "sem_texto", semana)] += 1
     return dict(sorted(c.items()))
 
+_EXE = {"rodando": False, "r": None}
+@app.get("/calibracao/exemplos_erro")
+def calibracao_exemplos_erro(t: str = "", k: str = "p_avaliacao", n: int = 6, novo: int = 0):
+    """29/11: exemplos reais por tipo de erro da semana (com conversa). Protegido por token de uso unico do Jarbas."""
+    import hashlib as _h
+    if _h.sha256(t.encode()).hexdigest() != "d8eb5d0e31d21322561a05213a2986ffd0a9ec3c6cef679ee9e36ee93428d52c":
+        raise HTTPException(status_code=404)
+    if novo:
+        _EXE["r"] = None
+    if not _EXE["rodando"] and _EXE["r"] is None:
+        _EXE["rodando"] = True
+        def _run():
+            try:
+                _EXE["r"] = _exemplos_erro(k, n)
+            except Exception as e:
+                import traceback as _tb
+                _EXE["r"] = {"erro": repr(e)[:200], "tb": _tb.format_exc()[-1500:]}
+            _EXE["rodando"] = False
+        threading.Thread(target=_run, daemon=True).start()
+    return _EXE
+
+def _exemplos_erro(k, n):
+    import datetime as _d
+    import calib_semana as _cs, calibracao as _c
+    db = _fw._get_db()
+    ini, fim = _d.date(2026, 11, 23), _d.date(2026, 11, 29)
+    sug = [d.to_dict() or {} for d in db.collection("jarbas_sugestoes").where("sugerido_dia", ">=", ini.isoformat())
+           .where("sugerido_dia", "<=", fim.isoformat()).stream()]
+    leads = _cs._leads()
+    fones = sorted({s.get("fone") for s in sug if s.get("fone")})
+    out, tot = [], 0
+    ini_t = _d.datetime(2026, 11, 20, 3, 0, tzinfo=_d.timezone.utc)
+    for f in fones:
+        l = leads.get(f)
+        if not l or k not in _cs._erros_lead(l):
+            continue
+        tot += 1
+        sit, est = _cs._situacao_hoje(f)
+        perdido = sit == "perdido" or (sit in ("andamento", "sem_oportunidade") and float(l.get("horas_desde_ultima") or 0) > 72)
+        if len(out) >= n:
+            continue
+        ia = l.get("ia") or {}
+        orc = []
+        for d in db.collection("escuta_vendas").where("fone", "==", f).limit(10).stream():
+            v = d.to_dict() or {}
+            orc.append({"status": v.get("status"), "valor": int(v.get("valor_centavos") or 0) // 100, "desc": str(v.get("descricao") or "")[:80], "data": str(v.get("data") or v.get("criado_em") or "")[:10]})
+        msgs = [{"de": m.get("de"), "data": str(m.get("data") or "")[:16], "txt": ((m.get("texto") or "") or ("[audio] " + (m.get("transcricao") or "")) if (m.get("texto") or m.get("transcricao")) else "[" + str(m.get("tipo")) + "]")[:350]}
+                for m in _c._msgs_fone(f, ini_t)]
+        out.append({"nome": l.get("nome"), "vendedora": next((s.get("vendedora") for s in sug if s.get("fone") == f and s.get("vendedora")), None),
+                    "situacao": sit, "estagio": est, "contado_como_perdido": perdido, "horas_desde_ultima": l.get("horas_desde_ultima"),
+                    "criterios": l.get("nota_criterios") or ia.get("criterios"), "falhas_ia": ia.get("abordagem_falhas"),
+                    "resumo_ia": str(ia.get("resumo") or ia.get("diagnostico") or "")[:400], "orcamentos": orc, "msgs": msgs[-25:]})
+    return {"k": k, "total_com_erro": tot, "exemplos": out}
+
 @app.get("/calibracao/status")
 def calibracao_status():
     """27/11: estado da calibracao do Jarbas (so contagens, sem PII)."""

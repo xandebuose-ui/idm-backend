@@ -189,12 +189,21 @@ def _triar(doc, modelo):
     for a in doc.get("anexos") or []:
         if a.get("b64") and "pdf" in (a.get("mime") or "").lower():
             conteudo.append({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": a["b64"]}})
-    msg = cli.messages.create(model=modelo, max_tokens=800, system=_SISTEMA, tools=[_FERRAMENTA],
-                              tool_choice={"type": "tool", "name": "triagem"},
+    conteudo.append({"type": "text", "text": "Responda chamando a ferramenta 'triagem'."})
+    # 28/11: modelos 5.5 recusam tool_choice forcado ("tool"/"any"); usa auto + instrucao (mesma correcao da calibracao)
+    msg = cli.messages.create(model=modelo, max_tokens=1500, system=_SISTEMA, tools=[_FERRAMENTA],
+                              tool_choice={"type": "auto"},
                               messages=[{"role": "user", "content": conteudo}])
     for b in msg.content:
         if getattr(b, "type", "") == "tool_use":
             return dict(b.input)
+    texto = "".join(getattr(b, "text", "") for b in msg.content)
+    m = re.search(r"\{.*\}", texto, re.S)
+    if m:
+        try:
+            return json.loads(m.group(0))
+        except Exception:
+            pass
     raise RuntimeError("triagem sem resposta estruturada")
 
 # ----------------------------------------------------------------- Clinic Expert

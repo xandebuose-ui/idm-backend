@@ -345,6 +345,36 @@ def _resgate_job():
     except Exception as e:
         ST.setdefault("resgate_audio", {}).update({"estado": "erro", "erro": repr(e)[:160]})
 
+def diag_audio_invalido(n=4):
+    """28/11: por que alguns audios dao 'Invalid URL' no download do CE. So formato, sem dado."""
+    import urllib.parse as _up
+    db = _db(); out = []
+    corte = _utc() - dt.timedelta(days=20)
+    for d in db.collection(os.environ.get("COLETOR_COLL_CONV", "escuta_conversas")).select([]).limit(400).stream():
+        if len(out) >= n:
+            break
+        for m in list(d.reference.collection("msgs_" + _utc().strftime("%Y-%m")).where("tipo", "in", list(_AUDIO)).limit(5).stream()):
+            x = m.to_dict() or {}
+            t = _c._parse(x.get("data"))
+            if not t or t < corte or (x.get("transcricao") or "").strip():
+                continue
+            it, err = _achar_item(x.get("conv"), x.get("id"), max_paginas=4)
+            if not it or it.get("fileData"):
+                continue
+            st0, js0 = _cc_post("/message/download-image/" + _up.quote(str(it.get("providerMessageId")), safe=""))
+            if st0 in (200, 201, 410):
+                continue
+            fm = it.get("fileMeta") if isinstance(it.get("fileMeta"), dict) else {}
+            out.append({"de": x.get("de"), "remetente_eh_equipe": x.get("de") == "equipe", "idade_dias": round((_utc() - t).total_seconds() / 86400, 1),
+                        "status": st0, "msg": (js0 or {}).get("message") if isinstance(js0, dict) else None,
+                        "url_host": _up.urlparse(fm.get("url") or "").netloc or None, "url_formato": _mascara(fm.get("url"))[:60],
+                        "filePath": _mascara(it.get("filePath")), "origin": _mascara(str(it.get("origin"))),
+                        "fileMeta_vals": {k: (type(v).__name__ if not isinstance(v, (str, int)) or k in ("name", "title", "description") else (v if k in ("mime", "extension", "size", "originalAttachmentType") else _mascara(str(v))[:30])) for k, v in fm.items()}})
+            if len(out) >= n:
+                break
+    ST["diag_audio"] = {"em": _c._iso(), "r": out}
+    return ST["diag_audio"]
+
 def teste_audio():
     out = []
     for a in _audios_no_banco():

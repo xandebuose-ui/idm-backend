@@ -1454,6 +1454,8 @@ def _coletor_start():
         _calib.iniciar(_coletor._SCHED, lambda: _TERM.get("result"), _cruz.contexto_ce)
         import calib_semana as _cals     # 28/11: backfill + resumo de segunda 07h + previa
         _cals.iniciar(_coletor._SCHED)
+        import transcricao as _transcr   # 28/11: audios novos -> texto (OpenAI se houver chave, senao CE)
+        _transcr.iniciar()
     except Exception as _ec:
         print("[calib] nao iniciou:", repr(_ec)[:120], flush=True)
     # 30/10: radar (msg nova -> termometro na hora) + ciclos proprios (nao dependem de alguem com o painel aberto)
@@ -1737,11 +1739,25 @@ def api_calibracao_ativar(versao: str, authorization: str = Header(default="")):
     import calib_semana as _cals
     return _cals.ativar(versao, perfil.get("name") or uid)
 
+@app.get("/calibracao/diag_audio")
+def calibracao_diag_audio():
+    """28/11: diagnostico dos audios com 'Invalid URL' (so formato). 1x a cada 3 min."""
+    import time as _tm, calib_semana as _cals
+    if _tm.time() - _SONDA["t"] < 180:
+        return _cals.ST.get("diag_audio") or {"aguarde": True}
+    _SONDA["t"] = _tm.time()
+    return _cals.diag_audio_invalido()
+
 @app.get("/calibracao/status")
 def calibracao_status():
     """27/11: estado da calibracao do Jarbas (so contagens, sem PII)."""
     import calibracao as _calib
     out = _calib.status()
+    try:
+        import transcricao as _transcr
+        out["transcricao"] = _transcr.status()
+    except Exception as _e:
+        out["transcricao"] = {"erro": repr(_e)[:100]}
     try:
         import calib_semana as _cals
         out["semana"] = _cals.status()

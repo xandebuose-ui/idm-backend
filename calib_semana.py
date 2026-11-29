@@ -1215,7 +1215,28 @@ def _lote_job():
         ST["backfill"].update({"estado": "lote_erro", "erro": repr(e)[:160]})
 
 def _semanal():
+    hoje = _c._sp_now().date()
+    fim_d = hoje - dt.timedelta(days=hoje.weekday() + 1)
+    ini_d = fim_d - dt.timedelta(days=6)
+    d = _db().collection(COLL_RES).document(ini_d.isoformat()).get().to_dict() or {}
+    if d and not d.get("previa") and d.get("enviado_manual"):
+        ST["resumo"]["pulado"] = "semana %s ja enviada manualmente" % ini_d.isoformat()
+        return
     resumo(enviar=True)
+
+def _resumo_manual_job():
+    """29/11 (pedido do Xandao): roda AGORA o resumo oficial da semana 23/11 a 29/11 para testar as propostas no WhatsApp.
+    O de segunda 07h pula essa semana para nao duplicar."""
+    ref = _db().collection(_c.COLL_EST).document("resumo_manual_29nov")
+    if (ref.get().to_dict() or {}).get("feito"):
+        return
+    ref.set({"feito": True, "inicio": _c._iso()}, merge=True)
+    time.sleep(90)
+    ini, fim = dt.date(2026, 11, 23), dt.date(2026, 11, 29)
+    r = resumo(ini, fim, enviar=True, previa=False)
+    _db().collection(COLL_RES).document(ini.isoformat()).set({"enviado_manual": True}, merge=True)
+    ref.set({"r": json.loads(json.dumps(r, default=str)), "envio": json.loads(json.dumps(ST["resumo"].get("envio"), default=str)),
+             "propostas_envio": json.loads(json.dumps(ST["resumo"].get("propostas_envio"), default=str)), "fim": _c._iso()}, merge=True)
 
 def iniciar(sched):
     if sched is None or os.environ.get("CALIB_SEMANA_ON", "1") == "0":
@@ -1229,6 +1250,7 @@ def iniciar(sched):
     except Exception as e:
         print("[calib-semana] hook respostas:", repr(e)[:100], flush=True)
     threading.Thread(target=_regen_job, daemon=True).start()
+    threading.Thread(target=_resumo_manual_job, daemon=True).start()
     if os.environ.get("CALIB_RESGATE_AUDIO_ON", "1") != "0":
         threading.Thread(target=_resgate_job, daemon=True).start()
     if os.environ.get("CALIB_PREVIA_ON", "1") != "0":

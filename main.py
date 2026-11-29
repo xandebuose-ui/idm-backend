@@ -1689,8 +1689,10 @@ def calibracao_previa_status():
     db = _fw._get_db()
     g = lambda c, d: (db.collection(c).document(d).get().to_dict() or {})
     pv = g("calib_estado", "previa_28nov"); lt = g("calib_estado", "backfill_lote")
+    rm = g("calib_estado", "resumo_manual_29nov"); pw = g("calib_estado", "propostas_whats")
     out = {"previa": {k: pv.get(k) for k in ("estado", "inicio", "fim", "r", "envio", "erro")},
-           "lote": {k: lt.get(k) for k in ("estado", "enviado_em", "n", "cortados_pelo_teto", "gravados", "custo_usd", "coletado_em")}}
+           "lote": {k: lt.get(k) for k in ("estado", "enviado_em", "n", "cortados_pelo_teto", "gravados", "custo_usd", "coletado_em")},
+           "resumo_manual": rm, "propostas_whats": {k: pw.get(k) for k in ("semana", "atual", "enviado_em", "ultimo_lido")}}
     try:
         docs = [d for d in db.collection("jarbas_calibracao").stream()]
         out["resumos"] = [{"semana": d.id, "previa": (d.to_dict() or {}).get("previa"), "gerado_em": (d.to_dict() or {}).get("gerado_em"),

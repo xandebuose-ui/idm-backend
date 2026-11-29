@@ -251,6 +251,85 @@ def teste_rotas_ce(transcrever=True):
     ST["teste_rotas_ce"] = {"em": _c._iso(), "r": out}
     return ST["teste_rotas_ce"]
 
+def resgatar_audios(dias=31, pausa=0.8):
+    """28/11 (aprovado pelo Xandao): transcreve pelo CE (message/transcribe) todos os audios dos ultimos `dias`
+    que ainda estao sem transcricao no banco. Grava o texto em `transcricao` da propria mensagem. Arquivo nunca e guardado.
+    Para sozinho se o CE recusar (credito/permissao) ou se houver 8 erros seguidos. Idempotente."""
+    import coletor as _col
+    db = _db()
+    R = ST.setdefault("resgate_audio", {})
+    R.update({"estado": "levantando", "inicio": _c._iso(), "feitos": 0, "erros": 0, "expirados": 0, "pulados": 0, "alvos": 0})
+    corte = _utc() - dt.timedelta(days=dias)
+    meses = sorted({corte.strftime("%Y-%m"), _utc().strftime("%Y-%m")})
+    alvos = defaultdict(list)                        # cid -> [(ref, mid)]
+    for d in db.collection(os.environ.get("COLETOR_COLL_CONV", "escuta_conversas")).stream():
+        for mes in meses:
+            try:
+                for m in d.reference.collection("msgs_" + mes).where("tipo", "in", list(_AUDIO)).stream():
+                    x = m.to_dict() or {}
+                    t = _c._parse(x.get("data"))
+                    if not t or t < corte or (x.get("transcricao") or "").strip():
+                        continue
+                    alvos[str(x.get("conv"))].append((m.reference, str(x.get("id"))))
+            except Exception:
+                pass
+    R["alvos"] = sum(len(v) for v in alvos.values()); R["conversas"] = len(alvos); R["estado"] = "transcrevendo"
+    seguidos = 0
+    for cid, lst in alvos.items():
+        ids = {mid for _, mid in lst}
+        mapa = {}
+        for p in range(15):                          # paginas DESC ate achar todos
+            items, total, err = _col._pagina_msgs(cid, p * 100, p * 100 + 100, "DESC")
+            if err or not items:
+                break
+            for it in items:
+                if str(it.get("id")) in ids:
+                    mapa[str(it.get("id"))] = it
+            if len(mapa) >= len(ids) or (total is not None and (p + 1) * 100 >= total):
+                break
+        for ref, mid in lst:
+            it = mapa.get(mid)
+            if not it or not it.get("providerMessageId"):
+                R["pulados"] += 1; continue
+            if (it.get("audioTextContent") or "").strip():
+                ref.set({"transcricao": it["audioTextContent"][:20000], "transcricao_origem": "ce"}, merge=True)
+                R["feitos"] += 1; continue
+            st, js = _cc_post("/message/transcribe", {"messageProviderId": it["providerMessageId"]})
+            txt = (js or {}).get("audioTextContent") if isinstance(js, dict) else None
+            if st in (200, 201) and txt:
+                ref.set({"transcricao": txt[:20000], "transcricao_origem": "ce", "transcrito_em": _c._iso()}, merge=True)
+                R["feitos"] += 1; seguidos = 0
+            elif st == 410:
+                R["expirados"] += 1; seguidos = 0
+            else:
+                R["erros"] += 1; seguidos += 1
+                R["ultimo_erro"] = {"status": st, "msg": ((js or {}).get("message") if isinstance(js, dict) else None)}
+                if st in (401, 402, 403) or seguidos >= 8:
+                    R["estado"] = "parado"; R["motivo"] = "CE recusou (%s)" % st
+                    _salvar_resgate(R); return dict(R)
+            if (R["feitos"] + R["erros"]) % 20 == 0:
+                _salvar_resgate(R)
+            time.sleep(pausa)
+    R["estado"] = "concluido"; R["fim"] = _c._iso()
+    _salvar_resgate(R)
+    return dict(R)
+
+def _salvar_resgate(R):
+    try:
+        _db().collection(_c.COLL_EST).document("resgate_audio").set(dict(R, atualizado=_c._iso()), merge=True)
+    except Exception:
+        pass
+
+def _resgate_job():
+    try:
+        d = _db().collection(_c.COLL_EST).document("resgate_audio").get().to_dict() or {}
+        if d.get("estado") in ("concluido", "parado"):
+            ST["resgate_audio"] = d; return
+        time.sleep(20)
+        resgatar_audios()
+    except Exception as e:
+        ST.setdefault("resgate_audio", {}).update({"estado": "erro", "erro": repr(e)[:160]})
+
 def teste_audio():
     out = []
     for a in _audios_no_banco():
@@ -857,6 +936,8 @@ def iniciar(sched):
         return
     sched.add_job(_semanal, "cron", day_of_week="mon", hour=7, minute=0, max_instances=1)
     sched.add_job(backfill_lote_coletar, "interval", minutes=20, max_instances=1, coalesce=True)
+    if os.environ.get("CALIB_RESGATE_AUDIO_ON", "1") != "0":
+        threading.Thread(target=_resgate_job, daemon=True).start()
     if os.environ.get("CALIB_PREVIA_ON", "1") != "0":
         def _seq():
             time.sleep(150)

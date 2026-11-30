@@ -706,6 +706,8 @@ def reenviar_falhas():
     for v in falhou:
         if fones.get(v):
             oks = [_d.enviar(t, fones[v]) for t in r["vendedoras"][v]]
+            if _sp_now().date().isoformat() == MUTIRAO_INI:
+                oks += [_d.enviar(t, fones[v]) for t in r["mutirao"][v]]
             res[v] = {"ok": all(o.get("ok") for o in oks), "erro": next((o.get("erro") for o in oks if not o.get("ok")), None), "reenvio": True}
     _fw._get_db().collection(COLL).document(hoje_d).set({"envios": res}, merge=True)
     return res

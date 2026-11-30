@@ -1013,6 +1013,7 @@ def _montar_casos(N):
             c["id"] = "E%d" % (len(casos) + 1)
             usados.add(c["fone"])
             casos.append({"id": c["id"], "tipo": "erro: " + _ca.ERRO_TXT[k], "lead": c["nome"], "vendedora": nv(c["vendedora"]),
+                          "quem_atendeu_de_fato": nv(c.get("atendeu")) if c.get("atendeu") else "não identificado",
                           "julgamento": c.get("o_que_aconteceu"), "conversa_completa": _ca.conversa_txt(convs[c["fone"]])})
     med = [s for s in N["sugs"] if s.get("resultado") and s.get("resposta_texto") and s.get("fone") in convs]
     grupos = (("vendedora escreveu diferente do Jarbas e a lead respondeu",
@@ -1185,7 +1186,7 @@ def _limpa_q(Q):
         if isinstance(v, str):
             Q[k] = _sem_ids(v)
         elif isinstance(v, list):
-            Q[k] = [(_sem_ids(x) if isinstance(x, str) else ({kk: _sem_ids(vv) for kk, vv in x.items()} if isinstance(x, dict) else x)) for x in v]
+            Q[k] = [(_sem_ids(x) if isinstance(x, str) else ({kk: (vv if kk in ("caso_id", "id") else _sem_ids(vv)) for kk, vv in x.items()} if isinstance(x, dict) else x)) for x in v]
         elif isinstance(v, dict):
             Q[k] = {kk: _sem_ids(vv) for kk, vv in v.items()}
     return Q
@@ -1371,7 +1372,7 @@ def aplicar_regra(texto, titulo, quem="Xandao (29/11, no chat)"):
 
 def _refazer_v4_job():
     """29/11: aplica as correcoes do Xandao e refaz o resumo da semana 23/11 SEM enviar. Ele valida no chat antes."""
-    ref = _db().collection(_c.COLL_EST).document("refazer_v7_30nov")
+    ref = _db().collection(_c.COLL_EST).document("refazer_v8_30nov")
     if (ref.get().to_dict() or {}).get("fim"):
         return
     ref.set({"inicio": _c._iso(), "tentativa": _c._iso()}, merge=True)   # retoma sozinho se o Render reiniciar no meio

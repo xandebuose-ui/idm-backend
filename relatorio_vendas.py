@@ -34,8 +34,9 @@ ERROS = {
     "t_1a": ("1ª resposta em {v} min (meta {sla} min)", "Responder em até 15 min no horário comercial. Lead que espera esfria."),
     "t_esperando": ("Lead esperando resposta há {v} (desde {q})", "Responder agora. Toda mensagem do lead precisa de retorno no mesmo turno."),
     "t_2o_toque": ("Sem 2º toque há {v} (última mensagem da equipe: {q})", "Retomar com uma pergunta concreta e 2 horários de Avaliação. Nunca deixar passar de 24h."),
-    "p_preco": ("Passou preço fechado antes da Avaliação", "Dar a faixa de valor e explicar que o valor final é definido na Avaliação, já oferecendo 2 horários."),
-    "p_avaliacao": ("Não convidou para a Avaliação com 2 horários", "Toda conversa termina num convite: \"tenho dia X às Y ou dia Z às W para sua Avaliação, qual fica melhor?\""),
+    "p_preco": ("Passou valor fechado em vez de faixa", "Quando pedirem preço, passe a faixa \"de X a Y\" e diga que o valor final sai na Avaliação, já oferecendo 2 horários."),
+    "t_retomada_fraca": ("Retomada fraca depois que a lead esfriou (desde {q})", "Retomar no mesmo dia ou no seguinte com ligação, áudio ou 2 horários. Mensagem longa não conta como retomada."),
+    "p_avaliacao": ("Lead decidindo e sem convite para a Avaliação com 2 horários", "Toda conversa termina num convite: \"tenho dia X às Y ou dia Z às W para sua Avaliação, qual fica melhor?\""),
     "p_outra_coisa": ("Ofereceu outra coisa no lugar da Avaliação (sessão, cortesia)", "O próximo passo é sempre a Avaliação com a Dra. Dayane. Cortesia e sessão vêm depois dela."),
     "p_cidade": ("Não perguntou cidade ou bairro", "Perguntar onde a pessoa mora logo no início, para saber se Barueri é viável."),
     "p_origem": ("Não perguntou como conheceu o Instituto", "Perguntar a origem quando a 1ª mensagem não for de anúncio."),
@@ -48,8 +49,20 @@ ERROS = {
     "c_etapa": ("A conversa está {q} e o CRM continua em {v}", "Atualizar a etapa no CRM para refletir a conversa."),
     "c_cadastro": ("Cadastro sem nome completo (\"{v}\")", "Perguntar o nome completo e corrigir o cadastro no CE."),
 }
-CURTO = {"t_1a": "1ª resposta acima de 15 min", "t_esperando": "Lead esperando resposta da equipe", "t_2o_toque": "Sem 2º toque em 24h",
-         "p_preco": "Preço fechado antes da Avaliação", "p_avaliacao": "Sem convite para Avaliação com 2 horários",
+NIVEL = {"t_1a": "🔴", "t_esperando": "🔴", "t_2o_toque": "🔴", "t_retomada_fraca": "🔴", "p_avaliacao": "🔴", "p_preco": "🔴",
+         "p_outra_coisa": "🔴", "c_sem_opp": "🟡", "c_sem_tarefa": "🟡", "c_etapa": "🟡", "p_cirurgia": "🟡", "p_truncada": "🟡",
+         "p_tom": "🟡", "p_info": "🟡", "p_cidade": "⚪", "p_origem": "⚪", "c_cadastro": "⚪"}
+_ORD = {"🔴": 0, "🟡": 1, "⚪": 2}
+DADO = {"p_cidade": "cidade", "p_origem": "origem", "c_cadastro": "nome completo"}
+SELLERS = {}
+for _p in os.environ.get("SELLERS_MAP", "96854:Julia Ignácio,103957:Isadora Rodrigues Santos,96191:Sem dona (fila)").split(","):
+    if ":" in _p:
+        _k, _v = _p.split(":", 1)
+        SELLERS[_k.strip()] = _v.strip()
+MUTIRAO_INI = os.environ.get("MUTIRAO_INICIO", "2026-11-30")
+MUTIRAO_FIM = os.environ.get("MUTIRAO_FIM", "2026-12-04")
+CURTO = {"t_retomada_fraca": "Retomada fraca depois que a lead esfriou", "t_1a": "1ª resposta acima de 15 min", "t_esperando": "Lead esperando resposta da equipe", "t_2o_toque": "Sem 2º toque em 24h",
+         "p_preco": "Valor fechado em vez de faixa", "p_avaliacao": "Lead decidindo sem convite com 2 horários",
          "p_outra_coisa": "Ofereceu outra coisa no lugar da Avaliação", "p_cidade": "Não perguntou cidade ou bairro",
          "p_origem": "Não perguntou a origem", "p_cirurgia": "Pós-op sem pergunta da cirurgia", "p_truncada": "Mensagem com erro ou truncada",
          "p_tom": "Tom frio ou robótico", "p_info": "Informação incorreta", "c_sem_opp": "Lead sem oportunidade no CRM",
@@ -104,7 +117,7 @@ def _fmt_tel(fone, crm_nat=None):
         return re.sub(r"^\+55\s*", "", crm_nat)
     f = re.sub(r"\D", "", str(fone or ""))
     if len(f) == 10:
-        return "(%s) %s%s-%s" % (f[:2], "9" if f[2] in "6789" else "", f[2:6], f[6:])
+        return "(%s) 9%s-%s" % (f[:2], f[2:6], f[6:])
     return f or "?"
 
 def _nome_incompleto(n):
@@ -129,6 +142,7 @@ def _carregar():
         cu = r.get("customer") or {}
         ph = cu.get("phone") or {}
         crm_nome[o.get("uuid") or d.id] = (cu.get("name"), ph.get("national_number") if isinstance(ph, dict) else None, r)
+        crm_nome[(o.get("uuid") or d.id) + "|seller"] = SELLERS.get(str(r.get("seller_id") or ""), o.get("vendedor"))
     term = db.collection(os.environ.get("TERM_COLL", "escuta_termometro")).document("atual").get().to_dict() or {}
     temp = {}
     for b in ("quente", "agendado", "morno", "frio", "cross_sell"):
@@ -164,7 +178,27 @@ def _ficha(db, l, crm_nome, temp, d, msgs):
     eq = [m for m in msgs if m.get("de") == "equipe"]
     vend = [m for m in eq if _vkey(m.get("remetente"))]
     chegada = _sp(l.get("primeira_chegada")) or (msgs[0]["_t"] if msgs else None)
-    dono = _vkey(vend[-1].get("remetente")) if vend else (_vkey((l.get("conduta") or {}).get("atendente")) or _turno(chegada))
+    dono_crm = _vkey(crm_nome.get(str(crm.get("uuid")) + "|seller") or crm.get("vendedor"))
+    if dono_crm:
+        dono, dono_ok = dono_crm, True
+    else:
+        dono = _vkey(vend[-1].get("remetente")) if vend else (_vkey((l.get("conduta") or {}).get("atendente")) or _turno(chegada))
+        dono_ok = False
+    lead_txt = [m for m in msgs if m.get("de") == "lead" and str(m.get("texto") or m.get("content") or "").strip()
+                and str(m.get("tipo") or "text") in ("text", "audio") and str(m.get("texto") or "") not in ("unsupported", "text")]
+    fd = re.sub(r"\D", "", str(fone or ""))
+    ruido = None
+    if re.search(r"fornecedor|distribuidora|ltda|representante|\bme\b|eireli", (nm or l.get("nome") or "").lower()):
+        ruido = "parece fornecedor ou empresa"
+    elif fd[2:6] in ("4003", "4004", "3003", "0800") or fd.startswith("0800"):
+        ruido = "número de empresa"
+    elif (nm or l.get("nome") or "").strip().startswith("+") and not (nm or l.get("nome") or "").strip().startswith("+55"):
+        ruido = "número do exterior"
+    elif not lead_txt and _nome_incompleto(nm or l.get("nome")):
+        ruido = "sem mensagem legível do contato"
+    mom = {(x.get("tipo") if isinstance(x, dict) else str(x)) for x in (ia.get("momentos") or [])}
+    ponto = (ia.get("intencao") in ("quer_preco", "quer_agendar") or tp in ("quente", "agendado")
+             or bool(mom & {"pediu_preco", "objecao_preco", "pediu_agendamento", "sumiu_apos_preco", "pediu_desconto"}))
     # inicio do periodo da vendedora (o que vem antes, no login do Xandao, nao entra)
     ini_v = vend[0]["_t"] if vend else None
     erros = []
@@ -184,7 +218,15 @@ def _ficha(db, l, crm_nome, temp, d, msgs):
     if l.get("esperando") == "equipe" and hd >= 2 and ult:
         add("t_esperando", _dur(hd), _dhm(ult["_t"], d))
     elif l.get("esperando") == "lead" and hd >= 24 and eq:
-        add("t_2o_toque", _dur(hd), _dhm(eq[-1]["_t"], d))
+        ult_lead = max((m["_t"] for m in msgs if m.get("de") == "lead" and m["_t"]), default=None)
+        apos = [m for m in eq if m["_t"] and ult_lead and m["_t"] > ult_lead]
+        if ponto and apos:
+            forte = any(str(m.get("tipo")) == "audio" or re.search(r"\b\d{1,2}\s?(h|:\d{2})\b", str(m.get("texto") or ""))
+                        for m in apos)
+            if not forte:
+                add("t_retomada_fraca", "", _dhm(apos[0]["_t"], d))
+        else:
+            add("t_2o_toque", _dur(hd), _dhm(eq[-1]["_t"], d))
     # processo: o que a leitura existente ja registrou
     vistos = set()
     for f in ia.get("abordagem_falhas") or []:
@@ -194,8 +236,8 @@ def _ficha(db, l, crm_nome, temp, d, msgs):
     cr = l.get("nota_criterios") or ia.get("criterios") or {}
     if cr.get("convidou_avaliacao_2_horarios") == "nao" and "p_avaliacao" not in vistos:
         vistos.add("p_avaliacao"); add("p_avaliacao")
-    if cr.get("preco_em_faixa_e_avaliacao_define") == "nao" and "p_preco" not in vistos:
-        vistos.add("p_preco"); add("p_preco")
+    if not ponto:
+        erros[:] = [e for e in erros if e[0] != "p_avaliacao"]
     if cr.get("perguntou_cidade_bairro") == "nao" and "p_cidade" not in vistos:
         vistos.add("p_cidade"); add("p_cidade")
     if cr.get("perguntou_origem") == "nao" and "p_origem" not in vistos and (l.get("origem_codigo") or "") in ("", "nao_informada"):
@@ -217,7 +259,9 @@ def _ficha(db, l, crm_nome, temp, d, msgs):
             "estagio": crm.get("estagio") or ("sem oportunidade" if l.get("situacao_crm") == "sem_oportunidade" else "?"),
             "origem": l.get("campanha_tintim") or l.get("origem") or "", "servicos": [s for s in serv if s != "nenhum_identificado"],
             "resumo": ia.get("resumo") or "", "erros": erros, "chegada": chegada, "horas": hd,
-            "esperando": l.get("esperando"), "msgs_eq": len(eq), "ini_v": ini_v}
+            "esperando": l.get("esperando"), "msgs_eq": len(eq), "ini_v": ini_v, "dono_ok": dono_ok, "ruido": ruido,
+            "ponto": ponto, "ult_eq": eq[-1]["_t"] if eq else None,
+            "t1min": (l.get("conduta") or {}).get("primeira_resposta_min")}
 
 def _universo(leads):
     return [l for l in leads if l.get("fone") and l.get("tipo_contato") not in FORA and l.get("identidade") != "cliente"
@@ -253,6 +297,7 @@ def montar(d=None):
             f["bloco"] = 2
         else:
             f["bloco"] = 3
+            f["erros"] = [e for e in f["erros"] if e[0][0] in "tc"]
         fichas.append(f)
     # repeticao
     ant = (dt.date.fromisoformat(d) - dt.timedelta(days=1)).isoformat()
@@ -263,7 +308,8 @@ def montar(d=None):
             kk = "%s|%s" % (f["fone"], k)
             rep[kk] = int(prev.get(kk, 0)) + 1
         f["rep"] = {k: rep["%s|%s" % (f["fone"], k)] for k, _, _, _ in f["erros"]}
-    return {"dia": d, "fichas": fichas, "rep": rep, "db": db}
+    t1 = {v: [f["t1min"] for f in fichas if f["bloco"] == 1 and f["dono"] == v and f.get("t1min") is not None] for v in VENDEDORAS}
+    return {"dia": d, "fichas": fichas, "rep": rep, "db": db, "t1": t1}
 
 def _erros_de(f, v):
     return [e for e in f["erros"] if (e[3] == v) or (e[3] is None and f["dono"] == v)]
@@ -272,10 +318,27 @@ def _de(M, v):
     """Fichas com erros da vendedora v (cada ficha recebe so os erros dela)."""
     out = []
     for f in M["fichas"]:
-        ev = _erros_de(f, v)
-        if ev:
+        if f.get("ruido"):
+            continue
+        ev = sorted(_erros_de(f, v), key=lambda e: _ORD[NIVEL.get(e[0], "🟡")])
+        if any(NIVEL.get(e[0]) in ("🔴", "🟡") for e in ev):
             out.append(dict(f, erros=ev))
     return out
+
+def _ruido_de(M, v):
+    return [f for f in M["fichas"] if f.get("ruido") and f["dono"] == v]
+
+def _acao(f):
+    ks = [e[0] for e in f["erros"]]
+    if "t_esperando" in ks:
+        return "Responder agora."
+    if "c_sem_opp" in ks:
+        return "Abrir a oportunidade e responder."
+    if f["temp"] in ("quente", "agendado") or f.get("ponto"):
+        return "Retomar hoje com ligação ou áudio e 2 horários de Avaliação."
+    if f["horas"] >= 24 * 10:
+        return "Decidir hoje: retomar com 2 horários, Perdido com motivo ou Desqualificado."
+    return "Retomar hoje com uma pergunta concreta e 2 horários."
 
 def _cartao(f, n, d):
     L = ["*%d. %s* · *%s*" % (n, f["nome"], f["tel"])]
@@ -283,23 +346,34 @@ def _cartao(f, n, d):
     if f["bloco"] == 3:
         sub += " · parado há %s" % _dur(f["horas"])
     L.append(sub)
-    comos = []
+    if not f.get("dono_ok"):
+        L.append("_dona deduzida pela conversa: a oportunidade está sem vendedora no CRM_")
+    comos, dado = [], []
     for k, v, q, _ in f["erros"]:
+        nv = NIVEL.get(k, "🟡")
+        if nv == "⚪":
+            dado.append(DADO.get(k, k)); continue
         rot = ERROS[k][0].format(v=v, q=q, sla=SLA_1A_MIN)
         r = f["rep"].get(k, 1)
         selo = ""
-        try:   # 28/11: erro que mais custa lead (do resumo semanal da calibracao)
+        try:   # 28/11 (frente da calibracao): erro que mais custa lead
             import calib_semana as _cs
             pe, le = _cs.custo_erros().get(k, (0, 0))
             if pe >= 2:
                 selo = "  ⚠️ este erro já custou %d leads" % pe
         except Exception:
             pass
-        L.append("❌ %s%s%s" % (rot, "  🔁 %dº dia" % r if r >= 2 else "", selo))
-        if ERROS[k][1] not in comos:
+        L.append("%s %s%s%s" % (nv, rot, "  🔁 %dº dia" % r if r >= 2 else "", selo))
+        if f["bloco"] != 3 and ERROS[k][1] not in comos:
             comos.append(ERROS[k][1])
-    if comos:
+    if f["bloco"] == 3:
+        if f.get("ult_eq"):
+            L.append("Último contato da equipe: %s" % _dhm(f["ult_eq"]))
+        L.append("👉 *O que fazer hoje:* " + _acao(f))
+    elif comos:
         L.append("👉 *Como deveria:* " + " ".join(comos[:2]))
+    if dado:
+        L.append("⚪ Completar no cadastro: " + ", ".join(dado))
     return "\n".join(L)
 
 _BLOCOS = {1: "🆕 *LEADS NOVOS DE ONTEM*", 2: "💬 *LEADS ANTIGOS QUE CONVERSARAM ONTEM*", 3: "⏸️ *LEADS PARADOS*"}
@@ -312,13 +386,6 @@ def texto_vendedora(M, v, para_gestao=False):
     T = ["*IDM · %s · %s %s*" % ("Alinhamento de " + NOME_V[v] if para_gestao else "Seu alinhamento, " + NOME_V[v],
                                  ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"][dd.weekday()], dd.strftime("%d/%m")),
          "_%d leads com ponto de ajuste · %d sem pendência. Vamos conversar no alinhamento da tarde._" % (len(fs), ok)]
-    try:   # 27/11: uso do termometro (calibracao do Jarbas) - cobrado todo dia no alinhamento
-        import calibracao as _calib
-        _bu = _calib.bloco_alinhamento(d, v)
-        if _bu:
-            T += [""] + _bu
-    except Exception as _eb:
-        print("[alinhamento] bloco uso erro:", repr(_eb)[:100], flush=True)
     msgs = []
     for b in (1, 2, 3):
         bl = [f for f in fs if f["bloco"] == b]
@@ -331,7 +398,18 @@ def texto_vendedora(M, v, para_gestao=False):
         cab = "%s (%d)" % (_BLOCOS[b], len(bl))
         parte = [cab] + [_cartao(f, i + 1, d) for i, f in enumerate(bl)]
         msgs.append(parte)
-    cnt = Counter(k for f in fs for k, _, _, _ in f["erros"])
+    rz = _ruido_de(M, v)
+    if rz:
+        msgs.append(["🧹 *PARA TRIAR OU MARCAR \"NÃO É LEAD\"* (%d)" % len(rz),
+                     "\n".join("• %s · %s · %s" % (f["nome"], f["tel"], f["ruido"]) for f in rz)])
+    try:   # 27/11 (frente da calibracao): uso do termometro
+        import calibracao as _calib
+        _bu = _calib.bloco_alinhamento(d, v)
+        if _bu:
+            T += [""] + _bu
+    except Exception as _eb:
+        print("[alinhamento] bloco uso erro:", repr(_eb)[:100], flush=True)
+    cnt = Counter(k for f in fs if f["bloco"] != 3 for k, _, _, _ in f["erros"] if NIVEL.get(k) == "🔴")
     pauta = ["💬 *Pauta de hoje*"]
     for i, (k, n) in enumerate(cnt.most_common(2)):
         pauta.append("%d. %s (%d leads)" % (i + 1, CURTO[k], n))
@@ -353,8 +431,99 @@ def texto_vendedora(M, v, para_gestao=False):
     out.append(cur)
     return out
 
+def _numeros(M, v):
+    d = M["dia"]
+    fs_v = [f for f in M["fichas"] if f["dono"] == v and not f.get("ruido")]
+    # 1a resposta: mediana dos leads novos de ontem da vendedora (vem da leitura ja registrada)
+    t1 = sorted(x for x in (M.get("t1") or {}).get(v, []) if x is not None)
+    med = t1[len(t1) // 2] if t1 else None
+    ag = None
+    try:
+        _col = M["db"].collection(os.environ.get("ESCUTA_CRM_ETAPAS_COLL", "escuta_crm_etapas"))
+        if not list(_col.limit(1).stream()):
+            raise RuntimeError("medicao ainda sem dado")
+        q = M["db"].collection(os.environ.get("ESCUTA_CRM_ETAPAS_COLL", "escuta_crm_etapas")).where("para", "==", "Agendamento").stream()
+        ag = sum(1 for x in q if str((x.to_dict() or {}).get("em") or "")[:10] in (d, (dt.date.fromisoformat(d) + dt.timedelta(days=1)).isoformat())
+                 and _vkey((x.to_dict() or {}).get("vendedor")) == v and _sp((x.to_dict() or {}).get("em")) and
+                 _sp((x.to_dict() or {}).get("em")).date().isoformat() == d)
+    except Exception:
+        ag = None
+    par = sum(1 for f in _de(M, v) if f["bloco"] == 3)
+    return med, ag, par
+
+def texto_enxuto(M, v, prev_parados=None):
+    """10h30 para a vendedora: uma mensagem so. 3 numeros, 5 leads para agir hoje, 1 erro para treinar."""
+    d = M["dia"]
+    dd = dt.date.fromisoformat(d)
+    hoje = _sp_now().date()
+    med, ag, par = _numeros(M, v)
+    fs = _de(M, v)
+    T = ["*IDM · Seu dia, %s · %s %s*" % (NOME_V[v], ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"][hoje.weekday()], hoje.strftime("%d/%m")), ""]
+    T.append("*📊 Seus números de ontem*")
+    T.append("• 1ª resposta (mediana): %s" % ("%d min" % med if med is not None else "sem lead novo"))
+    T.append("• Leads movidos para Agendamento: %s" % (ag if ag is not None else "medição começa hoje"))
+    T.append("• Leads parados: %d%s" % (par, (" (antes: %d)" % prev_parados) if prev_parados is not None else ""))
+    # so o que e de agora: leads de ontem e parados ha ate 3 dias. Os esquecidos ha mais tempo sao do mutirao.
+    rec = [f for f in fs if f["bloco"] != 3 or f["horas"] <= 72]
+    cand = sorted(rec, key=lambda f: (0 if any(e[0] == "t_esperando" for e in f["erros"]) else 1 if f["temp"] in ("quente", "agendado") else
+                                      2 if f.get("ponto") else 3 if f["bloco"] == 1 else 4, TEMP_ORD.get(f["temp"], 5), f["horas"]))
+    T.append("")
+    T.append("*🔥 Faça hoje, nesta ordem*")
+    for i, f in enumerate(cand[:5]):
+        e = f["erros"][0]
+        T.append("%d. *%s* · *%s*" % (i + 1, f["nome"], f["tel"]))
+        T.append("   %s %s → %s" % (NIVEL.get(e[0], "🟡"), ERROS[e[0]][0].format(v=e[1], q=e[2], sla=SLA_1A_MIN), _acao(f)))
+    cnt = Counter(k for f in fs if f["bloco"] != 3 for k, _, _, _ in f["erros"] if NIVEL.get(k) == "🔴")
+    if cnt:
+        k, n = cnt.most_common(1)[0]
+        ex = next((f for f in fs if f["bloco"] != 3 and any(e[0] == k for e in f["erros"])), None)
+        T.append("")
+        T.append("*🎯 Erro para treinar hoje*")
+        T.append("%s (%d leads ontem)%s" % (CURTO[k], n, (". Exemplo: %s" % ex["nome"]) if ex else ""))
+        T.append("👉 %s" % ERROS[k][1])
+        rmax = max((M["rep"].get("%s|%s" % (f["fone"], k), 1) for f in fs), default=1)
+        if rmax >= 5:
+            T.append("⚠️ 5º dia seguido com este erro: entra na trava de qualidade da variável.")
+        elif rmax >= 3:
+            T.append("⚠️ %dº dia seguido com este erro: vamos tratar individualmente." % rmax)
+    try:
+        import calibracao as _calib
+        _bu = _calib.bloco_alinhamento(d, v)
+        if _bu:
+            T += [""] + _bu
+    except Exception:
+        pass
+    if MUTIRAO_INI <= hoje.isoformat() <= MUTIRAO_FIM:
+        T.append("")
+        T.append("🧹 *Mutirão dos parados:* faltam %d até sexta %s." % (par, dt.date.fromisoformat(MUTIRAO_FIM).strftime("%d/%m")))
+    T.append("")
+    T.append("_O detalhe lead por lead fica com o Xandão para o alinhamento da tarde._")
+    T.append("_Responda *ok* para manter este canal aberto._")
+    return "\n".join(T)
+
+def texto_mutirao(M, v):
+    """Lista unica dos parados da vendedora, para decidir lead por lead ate MUTIRAO_FIM."""
+    fs = sorted([f for f in _de(M, v) if f["bloco"] == 3], key=lambda f: (TEMP_ORD.get(f["temp"], 5), -f["horas"]))
+    fim = dt.date.fromisoformat(MUTIRAO_FIM).strftime("%d/%m")
+    cab = ("*🧹 MUTIRÃO DOS PARADOS · %s · %d leads até sexta %s*\n\nPara cada lead, escolha UMA saída e registre no CRM com nota:\n"
+           "1. *Retomar hoje* com ligação ou áudio e 2 horários de Avaliação\n2. *Perdido* com motivo\n3. *Desqualificado* (não é perfil, região, fornecedor)\n\n"
+           "O que não for decidido até sexta, o IDM decide pela regra da cadência.") % (NOME_V[v], len(fs), fim)
+    linhas = ["%d. *%s* · *%s* · %s · parado há %s" % (i + 1, f["nome"], f["tel"], f["estagio"], _dur(f["horas"])) for i, f in enumerate(fs)]
+    out, cur = [], cab
+    for ln in linhas:
+        if len(cur) + len(ln) + 1 > 3500:
+            out.append(cur); cur = "*🧹 Mutirão (cont.)*"
+        cur += "\n" + ln
+    out.append(cur)
+    return out
+
 def gerar_alinhamento(d=None, gravar=True):
     M = montar(d)
+    try:
+        prev = (M["db"].collection(COLL).document((dt.date.fromisoformat(M["dia"]) - dt.timedelta(days=1)).isoformat()).get().to_dict() or {}).get("por_vendedora") or {}
+    except Exception:
+        prev = {}
+    enx = {v: [texto_enxuto(M, v, (prev.get(v) or {}).get("parados"))] for v in VENDEDORAS}
     res = {v: texto_vendedora(M, v) for v in VENDEDORAS}
     gest = {v: texto_vendedora(M, v, True) for v in VENDEDORAS}
     if gravar:
@@ -365,7 +534,8 @@ def gerar_alinhamento(d=None, gravar=True):
                          "erros": dict(Counter(k for f in fv for k, _, _, _ in f["erros"])), "fones": [f["fone"] for f in fv]}
         M["db"].collection(COLL).document(M["dia"]).set({"dia": M["dia"], "rep": M["rep"], "por_vendedora": resumo,
                                                          "gerado_em": _sp_now().isoformat(timespec="seconds")})
-    return {"dia": M["dia"], "vendedoras": res, "gestao": gest, "M": M}
+    return {"dia": M["dia"], "vendedoras": enx, "completo": res, "gestao": gest, "M": M,
+            "mutirao": {v: texto_mutirao(M, v) for v in VENDEDORAS}}
 
 # ---------------------------------------------------------------- mensagem 2 do Diario (narrativa dos leads do dia)
 def narrativa(d=None, fones_do_dia=None):
@@ -494,10 +664,15 @@ def _fones():
     import cadencia as _c
     return {v: _c.FONES.get(v) for v in VENDEDORAS}
 
+INICIO = os.environ.get("ALINHAMENTO_INICIO", "2026-11-30")      # combinado: primeiro envio automatico na segunda 30/11
+
+def _antes_do_inicio():
+    return _sp_now().date().isoformat() < INICIO
+
 def enviar_alinhamento(d=None):
     import diario as _d
-    if _sp_now().weekday() == 6:
-        return {"ok": True, "pulado": "domingo"}
+    if _sp_now().weekday() == 6 or (_antes_do_inicio() and not d):
+        return {"ok": True, "pulado": "domingo ou antes do inicio"}
     r = gerar_alinhamento(d)
     fones = _fones()
     res = {}
@@ -505,6 +680,8 @@ def enviar_alinhamento(d=None):
         if not fones.get(v):
             res[v] = {"ok": False, "erro": "sem telefone"}; continue
         oks = [_d.enviar(t, fones[v]) for t in r["vendedoras"][v]]
+        if _sp_now().date().isoformat() == MUTIRAO_INI:
+            oks += [_d.enviar(t, fones[v]) for t in r["mutirao"][v]]
         res[v] = {"ok": all(o.get("ok") for o in oks), "erro": next((o.get("erro") for o in oks if not o.get("ok")), None), "partes": len(oks)}
     for v in VENDEDORAS:
         for t in r["gestao"][v]:
@@ -535,7 +712,7 @@ def reenviar_falhas():
 
 def enviar_resumao(d=None):
     import diario as _d
-    if _sp_now().weekday() == 6:
+    if _sp_now().weekday() == 6 or (_antes_do_inicio() and not d):
         return {"ok": True, "pulado": "domingo"}
     return _d.enviar(resumao(d))
 

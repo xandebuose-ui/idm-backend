@@ -563,12 +563,24 @@ def _backfill_run(dias):
         _LOCKS["backfill"].release()
 
 # ============================================================================= CRM
+_SELLERS = {}
+for _p in os.environ.get("SELLERS_MAP", "96854:Julia Ignácio,103957:Isadora Rodrigues Santos,96191:Sem dona (fila)").split(","):
+    if ":" in _p:
+        _k, _v = _p.split(":", 1)
+        _SELLERS[_k.strip()] = _v.strip()
+
 def _seller(o):
     s = o.get("seller") or o.get("responsible") or o.get("user") or o.get("owner")
+    if not s and o.get("seller_id"):
+        sid = str(o.get("seller_id"))
+        return _SELLERS.get(sid) or ("vendedora id %s" % sid)
     if isinstance(s, dict):
         n = s.get("name")
         return "Sem dona (fila)" if (n or "").strip().lower() == "alexandre buose" else n   # 26/11: fila, nunca dono
     return s if isinstance(s, str) else None
+
+COLL_ETAPAS = os.environ.get("ESCUTA_CRM_ETAPAS_COLL", "escuta_crm_etapas")   # 29/11: historico de etapa por oportunidade
+_ETAPA_IDX = None
 
 def gravar_crm(opps, motivo="refresh"):
     """Grava as oportunidades que MUDARAM (hash por uuid). Chamado pelo gancho do refresh do cruzamento."""
@@ -583,7 +595,12 @@ def gravar_crm(opps, motivo="refresh"):
         if _CRM_IDX is None:
             d = db.collection(COLL_EST).document("crm_indice").get()
             _CRM_IDX = ((d.to_dict() or {}).get("h") or {}) if d.exists else {}
-        b, mudou = _Batch(db), 0
+        global _ETAPA_IDX
+        if _ETAPA_IDX is None:
+            d = db.collection(COLL_EST).document("crm_etapas_indice").get()
+            _ETAPA_IDX = ((d.to_dict() or {}).get("e") or {}) if d.exists else {}
+        semente = not _ETAPA_IDX
+        b, mudou, trans = _Batch(db), 0, 0
         for o in opps:
             uuid = o.get("uuid") or o.get("id")
             if not uuid:
@@ -613,12 +630,26 @@ def gravar_crm(opps, motivo="refresh"):
             if _CRM_IDX.get(uuid) == h:
                 continue
             doc["gravado_em"] = _iso()
+            _et = "%s|%s" % (doc.get("pipeline") or "", doc.get("estagio") or "")
+            _ant = _ETAPA_IDX.get(uuid)
+            if _ant != _et:
+                if _ant is not None and not semente:
+                    b.set(db.collection(COLL_ETAPAS).document(), {
+                        "uuid": uuid, "fone": fk, "nome": doc.get("nome"), "vendedor": doc.get("vendedor"),
+                        "pipeline_de": _ant.split("|", 1)[0], "de": _ant.split("|", 1)[1],
+                        "pipeline_para": doc.get("pipeline"), "para": doc.get("estagio"),
+                        "em": _iso(), "atualizado_em_ce": doc.get("atualizado_em_ce")})
+                    trans += 1
+                _ETAPA_IDX[uuid] = _et
             b.set(db.collection(COLL_CRM).document(uuid), doc)
             _CRM_IDX[uuid] = h
             mudou += 1
         b.flush()
         if mudou:
             db.collection(COLL_EST).document("crm_indice").set({"h": _CRM_IDX, "atualizado_em": _iso()})
+            db.collection(COLL_EST).document("crm_etapas_indice").set({"e": _ETAPA_IDX, "atualizado_em": _iso()})
+        if trans:
+            print("[coletor] %d mudanca(s) de etapa registrada(s) em %s" % (trans, COLL_ETAPAS), flush=True)
         _fim("crm", True, lidos=len(opps), gravados=mudou)
     except Exception as e:
         _fim("crm", False, lidos=len(opps or []), erro=repr(e))

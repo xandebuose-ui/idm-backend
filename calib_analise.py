@@ -38,6 +38,8 @@ _SCH_J = {"type": "object", "properties": {
     "retomada": {"type": "string", "enum": ["nao_se_aplica", "boa", "fraca", "nenhuma"]},
     "erro": {"type": "string", "enum": ["nenhum", "sem_proximo_passo", "retomada_fraca"]},
     "erro_na_semana": {"type": "boolean", "description": "o momento da falha aconteceu dentro do periodo informado"},
+    "atendeu": {"type": "string", "enum": ["julia", "isadora", "outra", "nao_identificado"],
+                "description": "quem da equipe conduziu a conversa no momento da falha (pela assinatura, apresentacao ou nome nas mensagens)"},
     "o_que_aconteceu": {"type": "string"}},
     "required": ["chegou_ponto_decisao", "propos_proximo_passo", "esfriou_depois", "retomada", "erro", "erro_na_semana", "o_que_aconteceu"]}
 
@@ -54,7 +56,8 @@ _SYS_J = ("Voce e um gerente comercial experiente do Instituto Dayane Mafra (pos
           "de ligacao (ex.: 'te liguei', 'tentei te ligar'), conte como ligacao. Se as duas falhas existirem, escolha a que "
           "fez a negociacao travar. Dar preco quando a lead pede e correto. Agendou, comprou ou fechou = 'nenhum'. "
           "'o_que_aconteceu': no maximo 2 frases simples, contando a negociacao como ela foi e onde travou, com dia da semana "
-          "e horario da conversa. Nunca invente. Portugues do Brasil, sem travessao. Responda usando a ferramenta 'julgamento'.")
+          "e horario da conversa. 'atendeu': quem da equipe conduzia a conversa no momento da falha (veja nomes nas linhas, "
+          "apresentacoes como 'sou a Isadora' e assinaturas); se nao der para saber, 'nao_identificado'. Nunca invente. Portugues do Brasil, sem travessao. Responda usando a ferramenta 'julgamento'.")
 
 def julgar(cli, modelo, nome, conversa, ini_d, fim_d):
     import json as _json
@@ -265,6 +268,7 @@ def erros_semana(fones, leads, sit_de, ini_d, fim_d, agora, valor_de, cli=None, 
             e["valor"] += valor_de(f)
         casos[k].append({"fone": f, "nome": (leads.get(f) or {}).get("nome") or "lead sem nome", "vendedora": donos.get(f),
                          "responsavel": donos.get(f), "fatos": {kk: j.get(kk) for kk in ("ponto_quando", "ponto_frase_lead", "retomada")},
+                         "atendeu": j.get("atendeu") if j.get("atendeu") in _c.VENDEDORAS else None,
                          "o_que_aconteceu": j.get("o_que_aconteceu"), "ult": max(m["_t"] for m in convs[f])})
     for k in casos:
         casos[k].sort(key=lambda c: c["ult"], reverse=True)

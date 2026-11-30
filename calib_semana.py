@@ -725,7 +725,11 @@ def custo_erros():
         if docs:
             for e in ((docs[0].to_dict() or {}).get("numeros") or {}).get("erros") or []:
                 if e.get("k"):
-                    out[e["k"]] = (int(e.get("perdidos") or 0), int(e.get("leads") or 0))
+                    v = (int(e.get("perdidos") or 0), int(e.get("leads") or 0))
+                    out[e["k"]] = v
+                    alias = {"retomada_fraca": "t_retomada_fraca", "sem_proximo_passo": "p_avaliacao"}.get(e["k"])
+                    if alias:
+                        out[alias] = v
     except Exception:
         pass
     _CUSTO.update({"t": time.time(), "d": out})
@@ -994,6 +998,9 @@ _SYS_Q = ("Voce e o analista comercial do Instituto Dayane Mafra (clinica de pos
           "devolva a lista vazia: proposta fraca e pior que nenhuma. (3) pauta do alinhamento: 1 caso real por vendedora, com o que "
           "conversar. (4) o que funcionou, casos em que a vendedora foi melhor que o Jarbas e falhas do Jarbas, curtos. "
           "NUNCA escreva contagens, porcentagens ou valores: os numeros ja vao prontos no relatorio. Use so datas e horarios da conversa. "
+          "REGRA FIRME: nenhuma proposta pode mandar convidar para a Avaliacao, oferecer horarios ou pedir entrada para lead "
+          "que ainda nao foi aquecida e qualificada ou que nao respondeu a qualificacao; o convite so vem no ponto de decisao. "
+          "Nunca cite os codigos dos casos (E1, A3 etc.) no texto: use o nome da lead. "
           "Portugues do Brasil, direto. NUNCA use travessao.")
 
 def _montar_casos(N):
@@ -1058,17 +1065,20 @@ def decisoes(N, Q):
         if e["perdidos"]:
             res = "%d %s perdida%s no CE%s." % (e["perdidos"], "dessas leads já está" if e["perdidos"] == 1 else "dessas leads já estão",
                                                  "" if e["perdidos"] == 1 else "s",
-                                                 (". Os orçamentos delas somam " + _r(e["valor"])) if e["valor"] else "")
+                                                 ((". O orçamento dela soma " if e["perdidos"] == 1 else ". Os orçamentos delas somam ") + _r(e["valor"])) if e["valor"] else "")
         else:
             res = "nenhuma está perdida no CE ainda; dá para recuperar."
         L = ["*%d. %s*" % (i + 1, tit),
              "*O que aconteceu:* %d das %d leads que chegaram ao ponto de decisão nesta semana %s." % (e["leads"], e.get("den") or e["leads"], frase),
-             "*Quem atendeu:* %s." % pv,
+             "*Dona no CRM:* %s." % pv,
              "*Resultado até agora:* %s" % res,
              "*Decisão:* %s" % acao,
              "*Quem acompanha:* você, no alinhamento das 10h30."]
         for c_ in (N["_casos_erro"].get(k) or [])[:1]:
-            L.append("*Caso real:* %s (%s): %s" % (c_["nome"], _c.NOME_V.get(c_["responsavel"], "sem responsável"), c_.get("o_que_aconteceu") or ""))
+            dona = _c.NOME_V.get(c_["responsavel"], "sem dona")
+            at = _c.NOME_V.get(c_.get("atendeu"))
+            quem = ("dona no CRM: %s · atendeu: %s" % (dona, at)) if at and at != dona else dona
+            L.append("*Caso real:* %s (%s): %s" % (c_["nome"], quem, c_.get("o_que_aconteceu") or ""))
         out.append("\n".join(L))
     return out
 
@@ -1106,6 +1116,7 @@ def resumo(ini_d=None, fim_d=None, enviar=False, previa=False):
             N["custo_semana_usd"] = round(N["custo_semana_usd"] + _custo(getattr(msg, "usage", None)), 2)
         except Exception as e:
             Q = {"erro": repr(e)[:140]}
+        Q = _limpa_q(Q) if isinstance(Q, dict) else Q
         # proposta so entra se apoiada num caso real que a IA recebeu (conversa completa)
         ids = {c.get("id"): c for c in (payload.get("casos") or [])} if Q and not Q.get("erro") else {}
         props = []
@@ -1155,6 +1166,30 @@ def partes(texto, lim=3500):
         out.append(cur)
     return out
 
+_RX_CASO_PAR = re.compile(r"\b([Cc]aso)\s+[AE]\d{1,2}\b\s*\(([^)]+)\)")
+_RX_ID_PAR = re.compile(r"\b[AE]\d{1,2}\b\s*\(([^)]+)\)")
+_RX_CASO = re.compile(r"\b([Cc]aso)\s+[AE]\d{1,2}\b")
+_RX_ID = re.compile(r"\s*\(?\b[AE]\d{1,2}\b\)?")
+
+def _sem_ids(t):
+    if not isinstance(t, str):
+        return t
+    t = _RX_CASO_PAR.sub(r"\1 de \2", t)
+    t = _RX_ID_PAR.sub(r"\1", t)
+    t = _RX_CASO.sub(r"\1", t)
+    t = _RX_ID.sub("", t)
+    return re.sub(r"\s{2,}", " ", t).replace(" :", ":").strip()
+
+def _limpa_q(Q):
+    for k, v in list(Q.items()):
+        if isinstance(v, str):
+            Q[k] = _sem_ids(v)
+        elif isinstance(v, list):
+            Q[k] = [(_sem_ids(x) if isinstance(x, str) else ({kk: _sem_ids(vv) for kk, vv in x.items()} if isinstance(x, dict) else x)) for x in v]
+        elif isinstance(v, dict):
+            Q[k] = {kk: _sem_ids(vv) for kk, vv in v.items()}
+    return Q
+
 def formatar(ini_d, fim_d, N, Q, props, ant, previa):
     """v4 (29/11): decisoes com numero medido e caso real; linguagem simples; cabe no celular."""
     L = ["*IDM · Semana de %s a %s · Jarbas e vendas*%s" % (ini_d.strftime("%d/%m"), fim_d.strftime("%d/%m"), " (PRÉVIA)" if previa else "")]
@@ -1173,11 +1208,6 @@ def formatar(ini_d, fim_d, N, Q, props, ant, previa):
             L.append("⚠️ %d conversas não puderam ser lidas pela IA" % jg["falhas_julgamento"])
     a_tot = ant.get("total")
     L.append("• Momentos em que a lead esperava resposta: %d%s" % (N["total"], _seta(N["total"], a_tot)))
-    for v, P in sorted(N["por_v"].items()):
-        u = ""
-        if P["ao_vivo"]:
-            u = " · abriu o termômetro em %d%% · copiou em %d%%" % (_pct(P["abriu"] + P["copiou"], P["ao_vivo"]), _pct(P["copiou"], P["ao_vivo"]))
-        L.append("• %s respondeu %d%s" % (_c.NOME_V.get(v, v), P["respostas"], u))
     g = N["grupos"]
     if g:
         L.append("• A lead voltou a responder em até 3 dias quando a resposta foi: " + " · ".join(
@@ -1313,9 +1343,12 @@ def _resumo_manual_job():
     ref.set({"r": json.loads(json.dumps(r, default=str)), "envio": json.loads(json.dumps(ST["resumo"].get("envio"), default=str)),
              "propostas_envio": json.loads(json.dumps(ST["resumo"].get("propostas_envio"), default=str)), "fim": _c._iso()}, merge=True)
 
-REGRA_AVALIACAO = ("Fechamento: o padrao e sempre conduzir para a Avaliacao com 2 horarios na mesma mensagem. Pedir entrada "
-                   "para garantir uma condicao so em situacao especial com prazo real (campanha com data, agenda limitada, "
-                   "reajuste anunciado), e o texto diz qual e o prazo. Dar preco quando a lead pede, depois de criado o interesse, e correto.")
+REGRA_AVALIACAO = ("Fechamento: o convite para a Avaliacao com 2 horarios na mesma mensagem so acontece depois que a lead foi "
+                   "acolhida, aquecida e qualificada e chegou ao ponto de decisao (perguntou valor, pagamento ou agenda, disse que "
+                   "gostou ou quer, reagiu bem a uma oferta). Nunca convidar de forma fria ou antecipada, nem para quem ainda nao "
+                   "respondeu a qualificacao. Pedir entrada para garantir uma condicao so em situacao especial com prazo real "
+                   "(campanha com data, agenda limitada, reajuste anunciado), e o texto diz qual e o prazo. Dar preco quando a lead "
+                   "pede, depois de criado o interesse, e correto.")
 
 def aplicar_regra(texto, titulo, quem="Xandao (29/11, no chat)"):
     """Grava uma regra decidida pelo dono direto no cerebro (nova versao), sem passar pela proposta semanal. Idempotente."""
@@ -1337,7 +1370,7 @@ def aplicar_regra(texto, titulo, quem="Xandao (29/11, no chat)"):
 
 def _refazer_v4_job():
     """29/11: aplica as correcoes do Xandao e refaz o resumo da semana 23/11 SEM enviar. Ele valida no chat antes."""
-    ref = _db().collection(_c.COLL_EST).document("refazer_v6_29nov")
+    ref = _db().collection(_c.COLL_EST).document("refazer_v7_30nov")
     if (ref.get().to_dict() or {}).get("fim"):
         return
     ref.set({"inicio": _c._iso(), "tentativa": _c._iso()}, merge=True)   # retoma sozinho se o Render reiniciar no meio

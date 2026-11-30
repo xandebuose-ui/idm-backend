@@ -210,7 +210,13 @@ def dono_crm(lead_doc, fone=None):
                    .where("fone", "==", fone).limit(10).stream()]
             ops.sort(key=lambda o: str(o.get("atualizado_em_ce") or ""), reverse=True)
             for o in ops:
-                raw = (o.get("raw") or {}) if isinstance(o.get("raw"), dict) else {}
+                raw = o.get("raw") or {}
+                if isinstance(raw, str):
+                    try:
+                        import json as _j
+                        raw = _j.loads(raw)
+                    except Exception:
+                        raw = {}
                 sid = str(o.get("seller_id") or raw.get("seller_id") or "")
                 nome = _SELLERS.get(sid) or o.get("vendedor")
                 v = _c._vkey(nome)

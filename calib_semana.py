@@ -1360,6 +1360,7 @@ def aplicar_regra(texto, titulo, quem="Xandao (29/11, no chat)"):
     n = len([d for d in db.collection("jarbas_cerebro").stream() if d.id != "ativo"]) + 2
     nova = "v%d" % n
     cab = "## Ajustes aprovados pelo gestor (calibração semanal)"
+    atual = "\n".join(l for l in atual.split("\n") if not l.startswith("- Fechamento: o padrao e sempre conduzir"))  # substitui a regra de 29/11
     t = atual if cab in atual else atual.rstrip() + "\n\n" + cab
     t += "\n- %s" % texto
     db.collection("jarbas_cerebro").document(nova).set({"texto": t, "criado_em": _c._iso(), "por": quem, "base": _jb.versao_ativa(),

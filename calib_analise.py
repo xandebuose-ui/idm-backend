@@ -72,6 +72,12 @@ def julgar(cli, modelo, nome, conversa, ini_d, fim_d):
         out = _jb._parse_json("".join(getattr(b_, "text", "") or "" for b_ in msg.content)) or {}
     return out, getattr(msg, "usage", None)
 
+_DIA = ("seg", "ter", "qua", "qui", "sex", "sáb", "dom")
+
+def quando(t):
+    x = _c._sp(t)
+    return "%s %s" % (_DIA[x.weekday()], x.strftime("%d/%m %H:%M"))
+
 def _d(t):
     return _c._sp(t).date()
 
@@ -189,7 +195,29 @@ def candidato(ms, rank, ini_d, fim_d):
         return False
     return any(ini_d <= _d(m["_t"]) <= fim_d for m in ms)
 
-def dono_crm(lead_doc):
+import os as _os
+_SELLERS = {}
+for _p in _os.environ.get("SELLERS_MAP", "96854:Julia Ignácio,103957:Isadora Rodrigues Santos,96191:Sem dona (fila)").split(","):
+    if ":" in _p:
+        _k, _v = _p.split(":", 1)
+        _SELLERS[_k.strip()] = _v.strip()
+
+def dono_crm(lead_doc, fone=None):
+    """Dona do lead no CRM do CE (seller_id da oportunidade mais recente; a outra frente mapeou os ids em 29/11)."""
+    if fone:
+        try:
+            ops = [d.to_dict() or {} for d in _c._db().collection(_os.environ.get("ESCUTA_CRM_COLL", "escuta_crm"))
+                   .where("fone", "==", fone).limit(10).stream()]
+            ops.sort(key=lambda o: str(o.get("atualizado_em_ce") or ""), reverse=True)
+            for o in ops:
+                raw = (o.get("raw") or {}) if isinstance(o.get("raw"), dict) else {}
+                sid = str(o.get("seller_id") or raw.get("seller_id") or "")
+                nome = _SELLERS.get(sid) or o.get("vendedor")
+                v = _c._vkey(nome)
+                if v:
+                    return v
+        except Exception:
+            pass
     return _c._vkey((lead_doc.get("crm") or {}).get("vendedor") or (lead_doc.get("conduta") or {}).get("atendente"))
 
 def erros_semana(fones, leads, sit_de, ini_d, fim_d, agora, valor_de, cli=None, modelo=None, custo=None):
@@ -203,7 +231,7 @@ def erros_semana(fones, leads, sit_de, ini_d, fim_d, agora, valor_de, cli=None, 
         if not ms:
             continue
         convs[f] = ms
-        donos[f] = dono_crm(leads[f]) or dono(ms, agora)
+        donos[f] = dono_crm(leads[f], f) or dono(ms, agora)
         if candidato(ms, _c._rank(sit_de(f)[1]), ini_d, fim_d):
             cands.append(f)
     jul = {}

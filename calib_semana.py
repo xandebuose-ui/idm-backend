@@ -1169,6 +1169,8 @@ def formatar(ini_d, fim_d, N, Q, props, ant, previa):
     jg = N.get("julgamento") or {}
     if jg:
         L.append("• Conversas lidas por inteiro: %d · chegaram ao ponto de decisão: %d" % (jg.get("candidatos", 0), jg.get("chegaram_ao_ponto", 0)))
+        if jg.get("falhas_julgamento"):
+            L.append("⚠️ %d conversas não puderam ser lidas pela IA" % jg["falhas_julgamento"])
     a_tot = ant.get("total")
     L.append("• Momentos em que a lead esperava resposta: %d%s" % (N["total"], _seta(N["total"], a_tot)))
     for v, P in sorted(N["por_v"].items()):
@@ -1335,7 +1337,7 @@ def aplicar_regra(texto, titulo, quem="Xandao (29/11, no chat)"):
 
 def _refazer_v4_job():
     """29/11: aplica as correcoes do Xandao e refaz o resumo da semana 23/11 SEM enviar. Ele valida no chat antes."""
-    ref = _db().collection(_c.COLL_EST).document("refazer_v5_29nov")
+    ref = _db().collection(_c.COLL_EST).document("refazer_v6_29nov")
     if (ref.get().to_dict() or {}).get("fim"):
         return
     ref.set({"inicio": _c._iso(), "tentativa": _c._iso()}, merge=True)   # retoma sozinho se o Render reiniciar no meio

@@ -1851,7 +1851,7 @@ def calibracao_semana_texto(t: str = "", semana: str = "2026-11-23"):
     db = _fw._get_db()
     doc = db.collection("jarbas_calibracao").document(semana).get().to_dict() or {}
     props = doc.get("propostas") or []
-    est = db.collection("calib_estado").document("refazer_v5_29nov").get().to_dict() or {}
+    est = db.collection("calib_estado").document("refazer_v6_29nov").get().to_dict() or {}
     return {"job": est, "texto": doc.get("texto"), "propostas": [_cs.texto_proposta(semana, props, i) for i in range(len(props))],
             "erros": (doc.get("numeros") or {}).get("erros")}
 
@@ -1891,6 +1891,32 @@ def calibracao_quem_mandou(t: str = "", novo: int = 0):
             _QM["rodando"] = False
         threading.Thread(target=_run, daemon=True).start()
     return _QM
+
+_COLS = {"rodando": False, "r": None}
+@app.get("/calibracao/colecoes")
+def calibracao_colecoes(t: str = "", novo: int = 0):
+    """29/11: colecoes do Firestore com quantidade de documentos (para conferir o que outra frente gravou)."""
+    _tok_ok(t)
+    if novo:
+        _COLS["r"] = None
+    if not _COLS["rodando"] and _COLS["r"] is None:
+        _COLS["rodando"] = True
+        def _run():
+            try:
+                db = _fw._get_db()
+                out = {}
+                for c in db.collections():
+                    try:
+                        n = c.count().get()[0][0].value
+                    except Exception as e:
+                        n = "?" + repr(e)[:40]
+                    out[c.id] = n
+                _COLS["r"] = out
+            except Exception as e:
+                _COLS["r"] = {"erro": repr(e)[:200]}
+            _COLS["rodando"] = False
+        threading.Thread(target=_run, daemon=True).start()
+    return _COLS
 
 @app.get("/calibracao/status")
 def calibracao_status():

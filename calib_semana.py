@@ -1391,22 +1391,76 @@ def _refazer_v4_job():
         out["erro"] = repr(e)[:200]; out["tb"] = traceback.format_exc()[-1500:]
     ref.set(json.loads(json.dumps(out, default=str)) | {"fim": _c._iso()}, merge=True)
 
+_RX_DATA = re.compile(r"\b(\d{1,2})/(\d{1,2})\b")
+
+def _so_da_semana(itens, ini_d, fim_d):
+    """Tira itens que citam datas fora do periodo (ex.: 'o que funcionou' com caso de 11/11 na semana de 23/11)."""
+    out = []
+    for x in itens or []:
+        ok = True
+        for d_, m_ in _RX_DATA.findall(x or ""):
+            try:
+                dd = dt.date(ini_d.year, int(m_), int(d_))
+            except ValueError:
+                continue
+            if not (ini_d <= dd <= fim_d + dt.timedelta(days=7)):
+                ok = False
+        if ok:
+            out.append(x)
+    return out
+
+def remontar(semana):
+    """Remonta o texto salvo com as ultimas correcoes (sem IA). Devolve o texto."""
+    ref = _db().collection(COLL_RES).document(semana)
+    doc = ref.get().to_dict() or {}
+    try:
+        ini_d = dt.date.fromisoformat(doc["semana"]); fim_d = dt.date.fromisoformat(doc["fim"])
+        Q = dict(doc.get("qualitativo") or {})
+        for k in ("funcionou", "vendedora_melhor", "falhas_jarbas"):
+            Q[k] = _so_da_semana(Q.get(k), ini_d, fim_d)
+        N = doc.get("numeros") or {}
+        N.setdefault("situacao", {}); N.setdefault("grupos", {}); N.setdefault("total", 0)
+        texto = formatar(ini_d, fim_d, N, Q, doc.get("propostas") or [], {}, False)
+        ref.set({"texto": texto, "qualitativo": Q}, merge=True)
+    except Exception as e:
+        texto = doc.get("texto") or ""
+        print("[calib-semana] remontar texto falhou:", repr(e)[:120], flush=True)
+    return texto, doc
+
 def enviar_semana(semana):
     """Envia o resumo ja gerado + a 1a proposta, depois do OK do Xandao."""
     import diario as _d
-    doc = _db().collection(COLL_RES).document(semana).get().to_dict() or {}
-    oks = [_d.enviar(t) for t in partes(doc.get("texto") or "")]
+    ref = _db().collection(COLL_RES).document(semana)
+    texto, doc = remontar(semana)
+    oks = [_d.enviar(t) for t in partes(texto)]
     r = {"partes": len(oks), "ok": all(o.get("ok") for o in oks)}
     if doc.get("propostas"):
         r["propostas"] = enviar_propostas(semana)
-    _db().collection(COLL_RES).document(semana).set({"aguardando_ok": False, "enviado_em": _c._iso()}, merge=True)
+    ref.set({"aguardando_ok": False, "enviado_em": _c._iso()}, merge=True)
     return r
+
+ENVIO_AGENDADO = {"semana": "2026-11-23", "quando": dt.datetime(2026, 11, 30, 10, 0, tzinfo=dt.timezone.utc)}   # 07h00 de Sao Paulo
+
+def _envio_agendado():
+    """30/11 (pedido do Xandao): envia o resumo corrigido da semana 23/11 as 07h. Uma vez so; sobrevive a reinicio."""
+    try:
+        if _utc() < ENVIO_AGENDADO["quando"]:
+            return
+        ref = _db().collection(_c.COLL_EST).document("envio_agendado_30nov")
+        if (ref.get().to_dict() or {}).get("enviado"):
+            return
+        ref.set({"enviado": True, "em": _c._iso()}, merge=True)
+        r = enviar_semana(ENVIO_AGENDADO["semana"])
+        ref.set({"r": json.loads(json.dumps(r, default=str))}, merge=True)
+    except Exception as e:
+        print("[calib-semana] envio agendado:", repr(e)[:120], flush=True)
 
 def iniciar(sched):
     if sched is None or os.environ.get("CALIB_SEMANA_ON", "1") == "0":
         return
     sched.add_job(_semanal, "cron", day_of_week="mon", hour=7, minute=0, max_instances=1)
     sched.add_job(backfill_lote_coletar, "interval", minutes=20, max_instances=1, coalesce=True)
+    sched.add_job(_envio_agendado, "interval", minutes=3, max_instances=1, coalesce=True)
     try:
         import coletor as _col
         if hook_respostas not in _col.NOVIDADE_HOOKS:
@@ -1416,6 +1470,7 @@ def iniciar(sched):
     threading.Thread(target=_regen_job, daemon=True).start()
     threading.Thread(target=_resumo_manual_job, daemon=True).start()
     threading.Thread(target=_refazer_v4_job, daemon=True).start()
+    threading.Thread(target=lambda: (time.sleep(45), remontar(ENVIO_AGENDADO["semana"])), daemon=True).start()
     if os.environ.get("CALIB_RESGATE_AUDIO_ON", "1") != "0":
         threading.Thread(target=_resgate_job, daemon=True).start()
     if os.environ.get("CALIB_PREVIA_ON", "1") != "0":

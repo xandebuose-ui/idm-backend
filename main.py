@@ -2706,3 +2706,9 @@ async def api_mkt_nota_grava(request: Request, authorization: str = Header(defau
         doc["criado_em"] = (dt.datetime.utcnow() - dt.timedelta(hours=3)).isoformat()[:16]
     ref.set(doc, merge=True)
     return {"ok": True, "id": ref.id}
+
+# ======================= PASSO 5: DIAGNOSTICO DO ATENDIMENTO (30/11) =======================
+# So leitura do banco; grava em escuta_diagnostico. Disparo por escuta_diagnostico_ctl/pedido (status=pendente).
+import diagnostico_atendimento as _diag_at
+_diag_at._admin_ok = _admin_ok
+app.include_router(_diag_at.router)

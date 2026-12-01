@@ -162,12 +162,15 @@ async def webhook_financeiro(request: Request, k: str = ""):
     # Conta Kids do Inter e da filha da Dayane: pessoal, fora do monitor (pedido 29/11)
     if re.search(r"conta\s*kids", ((p.get("assunto") or "") + " " + (p.get("texto") or "")[:2000]).lower()):
         return {"ok": True, "ignorado": "conta kids"}
-    anexos = []
+    anexos, orcamento = [], LIMITE_PDF     # Firestore: 1 MB por documento SOMANDO todos os PDFs (PSV 01/12 deu 500)
     for a in (p.get("anexos") or [])[:5]:
         b64 = a.get("b64") or ""
+        cabe = 0 < len(b64) <= orcamento
+        if cabe:
+            orcamento -= len(b64)
         anexos.append({"nome": (a.get("nome") or "")[:120], "mime": a.get("mime") or "",
                        "drive_url": a.get("drive_url") or "",
-                       "b64": b64 if len(b64) < LIMITE_PDF else "", "grande_demais": len(b64) >= LIMITE_PDF})
+                       "b64": b64 if cabe else "", "grande_demais": bool(b64) and not cabe})
     doc = {
         "conta": conta, "msg_id": mid, "thread_id": p.get("thread_id") or "",
         "de": (p.get("de") or "")[:200], "responder_a": (p.get("responder_a") or "")[:200],

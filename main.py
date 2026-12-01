@@ -957,7 +957,8 @@ def _fichas_termometro(ttl=300):
                 out[d.id] = {"tipo": x.get("tipo_contato"), "interno": x.get("interno"), "esperando": x.get("esperando"),
                              "ultima_msg_de": x.get("ultima_msg_de"), "ultima_msg_em": x.get("ultima_msg_em"),
                              "primeira_chegada": x.get("primeira_chegada"),
-                             "msgs_equipe": x.get("msgs_equipe_humanas"),
+                             "msgs_equipe": x.get("msgs_equipe_humanas"), "msgs_lead": x.get("msgs_lead"),
+                             "servicos": (x.get("ia") or {}).get("servicos") or [],
                              "dono": ((x.get("crm") or {}).get("vendedor") or (x.get("conduta") or {}).get("atendente"))}
             for d in db.collection("escuta_tipo_manual").stream():      # 30/10: botao "Nao e lead" vence a IA
                 m = d.to_dict() or {}
@@ -1043,8 +1044,11 @@ def _rodar_termometro(motivo="poll"):
                 cls = {"temperatura": "pendente", "motivo": "aguardando classificacao"}
             t = cls.get("temperatura")
             if t == "nao_lead":
+                _fx0 = fichas.get(_cruz._fone(L.get("telefone"))) or {}
                 if ident == "cliente":
                     t = "operacional"
+                elif _fx0.get("msgs_lead") == 0:
+                    t = "frio"      # 01/12 regra fixa: quem nunca respondeu e lead frio, nao "nao e lead"
                 else:   # 01/12: fornecedor/vaga/teste/spam lido pela IA sai do funil
                     fora["nao_lead_ia"] = fora.get("nao_lead_ia", 0) + 1
                     continue
@@ -1094,6 +1098,9 @@ def _rodar_termometro(motivo="poll"):
             # 01/12 (Xandao): recusou/adiou -> Encerrar (agradecer + Perdido; adiou: + tarefa com data). Nunca sobe para Quente.
             _desf = cls.get("desfecho") if ident != "cliente" and t != "agendado" else None
             acao = {"recusou": "encerrar", "adiou": "encerrar_retorno"}.get(_desf or "")
+            # 01/12 regra fixa: pos-op que "adiou" costuma ser cirurgia marcada para depois (stand-by ainda em decisao) -> sem acao
+            if acao == "encerrar_retorno" and any(str(s).startswith("pos_op") for s in (fx.get("servicos") or [])):
+                acao = None
             if acao and t in ("quente", "morno"):
                 t = "frio"
             if ident == "cliente" or t == "agendado":

@@ -184,7 +184,8 @@ def analisar(conv_id, meta=None):
     if not linhas:
         return {"ok": False, "motivo": "sem conversa legivel", "conv_id": conv_id}
     cached = _cache_get(conv_id)
-    if cached and cached.get("last_date") == last_date and cached.get("analise") and cached["analise"].get("temperatura"):
+    if (cached and cached.get("last_date") == last_date and cached.get("analise") and cached["analise"].get("temperatura")
+            and (cached["analise"].get("_acao") or "") == (meta.get("acao") or "")):
         _avisa(conv_id, cached["analise"], last_date, meta)
         return {"ok": True, "cache": True, "conv_id": conv_id, **cached["analise"]}
     transcript = "\n".join(linhas[-60:])
@@ -203,6 +204,13 @@ def analisar(conv_id, meta=None):
         _ops = "; ".join(("%s | %s | %s" % (_rs(o.get("amount")), o.get("pipeline") or "-", o.get("stage") or "-")) for o in _ce["oportunidades"][:4])
         ctx.append("Oportunidades no CRM do CE: " + _ops)
     if _ce.get("tags"): ctx.append("Tags no CE: " + str(_ce["tags"]))
+    if meta.get("acao") == "encerrar":      # 01/12: regra do gestor, ultima mensagem nunca e da cliente
+        ctx.append("ACAO DO TERMOMETRO: ENCERRAR. A pessoa recusou ou nao ha como avancar. A mensagem deve ENCERRAR com cordialidade: "
+                   "agradecer o contato, deixar a porta aberta, sem insistir e sem oferecer horario. Na conducao: mandar a mensagem e marcar Perdido no CRM.")
+    elif meta.get("acao") == "encerrar_retorno":
+        ctx.append("ACAO DO TERMOMETRO: ENCERRAR COM RETORNO. A pessoa adiou para um momento futuro. A mensagem deve dizer que entendemos, "
+                   "combinar que vamos procura-la no momento que ela indicou (cite o mes/periodo) e agradecer, sem insistir. "
+                   "Na conducao: mandar a mensagem, marcar Perdido no CRM e criar tarefa com a data de retorno.")
     if _ce.get("annotation"): ctx.append("Anotacao no CE: " + str(_ce["annotation"]))
     system = _system_analise()
     user = ("Contexto do lead:\n" + ("\n".join(ctx) or "(sem metadados)") +
@@ -220,6 +228,7 @@ def analisar(conv_id, meta=None):
     except Exception as e:
         return {"ok": False, "motivo": "falha modelo: " + str(e)[:140], "conv_id": conv_id}
     analise = {k: str(parsed.get(k, "")).strip() for k in ("temperatura", "diagnostico", "conducao", "mensagem")}
+    analise["_acao"] = meta.get("acao") or ""
     _cache_set(conv_id, {"analise": analise, "last_date": last_date,
                          "gerado_em": int(time.time()), "modelo": _MODEL})
     _avisa(conv_id, analise, last_date, meta)
@@ -276,7 +285,12 @@ _TEMP_SYS2 = (
     "- Dica 'cliente' + quer comprar coisa nova -> cross_sell.\n"
     "- Dica 'novo' ou 'lead' -> quente/morno/frio pela intencao.\n"
     "- Mesmo sem a dica, se a conversa e so logistica de paciente (confirmar horario de sessao) -> operacional; se e intencao de compra -> quente/morno/frio ou cross_sell.\n"
-    "Responda SOMENTE um JSON: {\"temperatura\":\"quente|morno|frio|cross_sell|operacional|nao_lead\",\"motivo\":\"frase curta\"}."
+    "DESFECHO (01/12/2026, aprovado pelo gestor), olhando o FIM da conversa:\n"
+    "- recusou: a pessoa disse que nao quer, nao tem interesse, nao tem nada a tratar, ou ficou claro que nao ha como avancar.\n"
+    "- adiou: a pessoa disse que vai deixar para depois com um momento definido ou aproximado (ano que vem, depois das ferias, "
+    "quando receber, depois da cirurgia em tal mes).\n"
+    "- nenhum: qualquer outro caso (inclusive 'vou ver' sem prazo e conversa ainda em andamento).\n"
+    "Responda SOMENTE um JSON: {\"temperatura\":\"quente|morno|frio|cross_sell|operacional|nao_lead\",\"desfecho\":\"nenhum|recusou|adiou\",\"motivo\":\"frase curta\"}."
 )
 
 def classifica_lead(conv_id, modelo, identidade="novo"):
@@ -288,8 +302,9 @@ def classifica_lead(conv_id, modelo, identidade="novo"):
     _schema_cl = {"type": "object", "properties": {
         "temperatura": {"type": "string",
                         "enum": ["quente", "morno", "frio", "cross_sell", "operacional", "nao_lead"]},
+        "desfecho": {"type": "string", "enum": ["nenhum", "recusou", "adiou"]},
         "motivo": {"type": "string", "description": "frase curta, ate 14 palavras"}},
-        "required": ["temperatura", "motivo"]}
+        "required": ["temperatura", "desfecho", "motivo"]}
     try:
         return _struct_call(modelo, _TEMP_SYS2, user, _schema_cl, "classificar", 300)
     except Exception as e:

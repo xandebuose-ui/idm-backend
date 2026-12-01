@@ -190,6 +190,16 @@ _CONFIRMA = re.compile(
     r"[\s!.,;\W]*)+$", re.I)
 _ULT_CACHE = {}
 
+def _eh_confirmacao(txt, tipo=None):
+    """01/12: figurinha, reacao ou mensagem so de emoji tambem encerram (nao pedem resposta)."""
+    if str(tipo or "").lower() in ("sticker", "reaction"):
+        return True
+    if not txt:
+        return False
+    if not re.search(r"[0-9A-Za-zÀ-ÿ]", txt) and len(txt) <= 40:
+        return True
+    return len(txt) <= 120 and "?" not in txt and bool(_CONFIRMA.match(txt))
+
 def ultima_do_lead(conv_id, lt):
     """Quando a ultima mensagem e do lead: ela pede resposta? Nao pede se for so confirmacao/agradecimento
     ou se a equipe reagiu com emoji a ela. Cache por (conversa, data da ultima msg)."""
@@ -203,7 +213,7 @@ def ultima_do_lead(conv_id, lt):
             txt = (_m.get("texto") or "").strip()
             reac = _m.get("reacoes") or []
             out = {"de": _m.get("de"), "reagida": any(r != "lead" for r in reac),
-                   "confirmacao": bool(txt) and len(txt) <= 120 and "?" not in txt and bool(_CONFIRMA.match(txt)),
+                   "confirmacao": _eh_confirmacao(txt, _m.get("tipo")),
                    "tipo": _m.get("tipo"), "n_reacoes": len(reac), "fonte": "banco"}
             _ULT_CACHE[k] = out
             return out
@@ -222,7 +232,7 @@ def ultima_do_lead(conv_id, lt):
     reagida = any(isinstance(r, dict) and str(r.get("senderType") or r.get("sender_type") or "users").lower() != "contacts"
                   for r in reacoes) or (bool(reacoes) and not any(isinstance(r, dict) for r in reacoes))
     out = {"de": "lead" if m.get("senderType") == "contacts" else "equipe", "reagida": bool(reagida),
-           "confirmacao": bool(txt) and len(txt) <= 120 and "?" not in txt and bool(_CONFIRMA.match(txt)),
+           "confirmacao": _eh_confirmacao(txt, m.get("type")),
            "tipo": m.get("type"), "n_reacoes": len(reacoes)}
     if len(_ULT_CACHE) > 3000:
         _ULT_CACHE.clear()

@@ -261,7 +261,7 @@ def ciclo_auto():
         _vistos = set()
         for b in BALDES:
             for it in res.get(b) or []:
-                if it.get("pendencia") != "Lead esperando resposta" or it.get("escalado"):
+                if not (it.get("pendencia") == "Lead esperando resposta" or str(it.get("pendencia") or "").startswith("Encerrar")) or it.get("escalado"):
                     continue
                 if str(it.get("conv")) in _vistos:
                     continue
@@ -290,7 +290,7 @@ def ciclo_auto():
                 ce = _CTX_CE(it.get("telefone"), it.get("nome")) if (_CTX_CE and it.get("telefone")) else {}
             except Exception:
                 ce = {}
-            r = _jb.analisar(cid, {"nome": it.get("nome"), "temperatura": it.get("temperatura") or b, "origem": it.get("identidade"),
+            r = _jb.analisar(cid, {"nome": it.get("nome"), "temperatura": it.get("temperatura") or b, "origem": it.get("identidade"), "acao": it.get("acao") or "",
                                    "identidade": it.get("identidade"), "ce": ce, "telefone": it.get("telefone"),
                                    "_origem": "auto"})
             db.collection(COLL_CONV).document(cid).set({"auto_lt": it.get("lt"), "auto_em": _iso(),

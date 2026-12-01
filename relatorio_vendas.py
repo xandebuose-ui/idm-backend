@@ -48,9 +48,11 @@ ERROS = {
     "c_sem_tarefa": ("Oportunidade em {q}, sem tarefa e sem agendamento", "Criar tarefa com data (ligar, nova abordagem) ou agendar. Desistiu? Mover para Perdido com motivo."),
     "c_etapa": ("A conversa está {q} e o CRM continua em {v}", "Atualizar a etapa no CRM para refletir a conversa."),
     "c_cadastro": ("Cadastro sem nome completo (\"{v}\")", "Perguntar o nome completo e corrigir o cadastro no CE."),
+    "c_encerrar": ("Lead {v} e a conversa não foi encerrada (última mensagem é da cliente ou falta o Perdido)",
+                   "Mandar mensagem de agradecimento e marcar Perdido no CRM. Se ela adiou, dizer quando vamos retomar e criar tarefa com a data. A última mensagem nunca é da cliente."),
 }
 NIVEL = {"t_1a": "🔴", "t_esperando": "🔴", "t_2o_toque": "🔴", "t_retomada_fraca": "🔴", "p_avaliacao": "🔴", "p_preco": "🔴",
-         "p_outra_coisa": "🔴", "c_sem_opp": "🟡", "c_sem_tarefa": "🟡", "c_etapa": "🟡", "p_cirurgia": "🟡", "p_truncada": "🟡",
+         "p_outra_coisa": "🔴", "c_encerrar": "🔴", "c_sem_opp": "🟡", "c_sem_tarefa": "🟡", "c_etapa": "🟡", "p_cirurgia": "🟡", "p_truncada": "🟡",
          "p_tom": "🟡", "p_info": "🟡", "p_cidade": "⚪", "p_origem": "⚪", "c_cadastro": "⚪"}
 _ORD = {"🔴": 0, "🟡": 1, "⚪": 2}
 DADO = {"p_cidade": "cidade", "p_origem": "origem", "c_cadastro": "nome completo"}
@@ -66,7 +68,7 @@ CURTO = {"t_retomada_fraca": "Retomada fraca depois que a lead esfriou", "t_1a":
          "p_outra_coisa": "Ofereceu outra coisa no lugar da Avaliação", "p_cidade": "Não perguntou cidade ou bairro",
          "p_origem": "Não perguntou a origem", "p_cirurgia": "Pós-op sem pergunta da cirurgia", "p_truncada": "Mensagem com erro ou truncada",
          "p_tom": "Tom frio ou robótico", "p_info": "Informação incorreta", "c_sem_opp": "Lead sem oportunidade no CRM",
-         "c_sem_tarefa": "Oportunidade sem tarefa nem agendamento", "c_etapa": "Etapa do CRM desatualizada", "c_cadastro": "Cadastro sem nome completo"}
+         "c_sem_tarefa": "Oportunidade sem tarefa nem agendamento", "c_etapa": "Etapa do CRM desatualizada", "c_cadastro": "Cadastro sem nome completo", "c_encerrar": "Conversa não encerrada (agradecer e Perdido)"}
 FALHA_IA = {"passou_preco_fechado": "p_preco", "nao_conduziu_para_avaliacao": "p_avaliacao", "nao_perguntou_cidade_bairro": "p_cidade",
             "tom_frio_ou_robotico": "p_tom", "informacao_incorreta": "p_info",
             "ofereceu_outra_coisa_no_lugar_da_avaliacao": "p_outra_coisa", "mensagem_com_erro_ou_truncada": "p_truncada",
@@ -156,6 +158,8 @@ def _carregar():
                 f = f[2:]
             f = f[:2] + f[-8:] if len(f) >= 10 else f
             temp[f] = (b, it.get("motivo") or "")
+            if it.get("acao"):
+                temp["_acao|" + f] = it["acao"]
     return db, leads, crm_nome, temp
 
 def _msgs(db, fone, desde_mes=None):
@@ -259,6 +263,10 @@ def _ficha(db, l, crm_nome, temp, d, msgs):
         add("c_etapa", crm.get("estagio"), "em fase de horário/agendamento" if tp == "agendado" else "quente")
     if _nome_incompleto(nome):
         add("c_cadastro", nome[:30])
+    _ac = temp.get("_acao|" + str(fone))     # 01/12: recusou/adiou sem encerramento ha 1 dia ou mais
+    if _ac and hd >= 24:
+        erros[:] = [e for e in erros if e[0] not in ("t_esperando", "t_2o_toque", "t_retomada_fraca", "p_avaliacao")]
+        add("c_encerrar", "recusou" if _ac == "encerrar" else "adiou")
     return {"fone": fone, "nome": nome, "tel": _fmt_tel(fone, nat), "dono": dono, "temp": tp, "motivo": motivo,
             "estagio": crm.get("estagio") or ("sem oportunidade" if l.get("situacao_crm") == "sem_oportunidade" else "?"),
             "origem": l.get("campanha_tintim") or l.get("origem") or "", "servicos": [s for s in serv if s != "nenhum_identificado"],

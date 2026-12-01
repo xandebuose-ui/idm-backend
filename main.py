@@ -916,7 +916,7 @@ def _fonte_de_leads():
     aplicar_gate = (modo != "dedicado")
     return convs, aplicar_gate
 
-TERM_CRITERIO = "v3"     # 01/12: v3 = primeiro contato nunca e frio + nao_lead (mudar a versao reclassifica todos)
+TERM_CRITERIO = "v4"     # 01/12: v4 = v3 + desfecho (recusou/adiou -> Encerrar) (mudar a versao reclassifica todos)
 TERM_DIAS_QUENTE = int(os.environ.get("TERM_DIAS_QUENTE", "3"))
 TERM_DIAS_MORNO = int(os.environ.get("TERM_DIAS_MORNO", "10"))
 TERM_SLA_RESP_MIN = int(os.environ.get("TERM_SLA_RESP_MIN", "15"))   # 01/12: lead sem resposta ha 15 min uteis tambem aparece em Quente
@@ -1091,11 +1091,24 @@ def _rodar_termometro(motivo="poll"):
                     _u = None
                 if _u and (_u.get("confirmacao") or _u.get("reagida") or _u.get("de") == "equipe"):
                     esperando = False
+            # 01/12 (Xandao): recusou/adiou -> Encerrar (agradecer + Perdido; adiou: + tarefa com data). Nunca sobe para Quente.
+            _desf = cls.get("desfecho") if ident != "cliente" and t != "agendado" else None
+            acao = {"recusou": "encerrar", "adiou": "encerrar_retorno"}.get(_desf or "")
+            if acao and t in ("quente", "morno"):
+                t = "frio"
             if ident == "cliente" or t == "agendado":
                 em_dia = not esperando
             else:
                 em_dia = bool(pp.get("ok")) and not esperando
-            if esperando:
+            if acao:
+                em_dia = False
+                if esperando:
+                    pend = ("Encerrar: agradecer e marcar Perdido" if acao == "encerrar"
+                            else "Encerrar com retorno: avisar quando retomamos, marcar Perdido e criar tarefa com data")
+                else:
+                    pend = ("Marcar Perdido no CRM" if acao == "encerrar"
+                            else ("Marcar Perdido no CRM" if pp.get("tipo") == "tarefa" else "Marcar Perdido e criar tarefa com a data de retorno"))
+            elif esperando:
                 pend = "Lead esperando resposta"
             elif ident != "cliente" and sit == "sem_opp":
                 pend = "Sem oportunidade no CRM"
@@ -1144,14 +1157,14 @@ def _rodar_termometro(motivo="poll"):
                 atencao.append({"conv": cid, "nome": nome, "telefone": fone_raw, "grupo": t, "problema": _prob,
                                 "dono": fx.get("dono") or "sem dono"})
             _card = {"conv": cid, "nome": nome, "telefone": fone_raw, "lt": lt, "dias": dias,
-                              "identidade": ident, "motivo": cls.get("motivo", ""),
+                              "identidade": ident, "motivo": cls.get("motivo", ""), "acao": acao,
                               "alerta": alerta, "vazamento": vazamento,
                               "em_dia": bool(em_dia), "pendencia": "" if em_dia else pend,
                               "status_ok": ok_txt if em_dia else "",
                               "pp": {k: pp.get(k) for k in ("tipo", "quando", "etapa", "atualizar_etapa", "servico")} if pp else {}}
             # 01/12: lead esperando resposta nossa vai para "Responder agora" (topo), com a temperatura como rotulo;
             # se ficar 15 min uteis sem resposta, aparece TAMBEM em Quente (escalado), sem contar como quente.
-            if esperando and ident != "cliente" and t in ("quente", "morno", "frio"):
+            if esperando and not acao and ident != "cliente" and t in ("quente", "morno", "frio"):
                 _card["temperatura"] = t
                 _esp = _min_uteis_desde(lt)
                 _card["espera_min"] = _esp
@@ -1177,7 +1190,7 @@ def _rodar_termometro(motivo="poll"):
             _origem = {}
         entrada = {"hoje": _eh, "semana": _es, "origem": _origem}
         for _k in baldes:
-            baldes[_k].sort(key=lambda x: (x.get("em_dia", False), x.get("pendencia") != "Lead esperando resposta",
+            baldes[_k].sort(key=lambda x: (x.get("em_dia", False), not (x.get("pendencia") == "Lead esperando resposta" or str(x.get("pendencia") or "").startswith("Encerrar")),
                                            "" if not x.get("lt") else "~" + "".join(chr(255 - ord(ch)) for ch in x["lt"])))
         try:   # 26/11: fila sem dona entra no "Atencao agora"
             _fdoc = __import__("firebase_writer")._get_db().collection("escuta_fila").document("atual").get().to_dict() or {}
@@ -1288,9 +1301,17 @@ def painel_analise(token: str, conv_id: str, nome: str = "", temperatura: str = 
         ce = _cruz.contexto_ce(telefone, nome) if telefone else {}
     except Exception as e:
         ce = {"erro": str(e)[:80]}
+    _acao = ""
+    try:   # 01/12: cartao com acao Encerrar -> Jarbas sugere a mensagem de encerramento
+        for _b in ("frio", "morno", "quente", "responder_agora"):
+            for _c in ((_TERM.get("result") or {}).get(_b) or []):
+                if str(_c.get("conv")) == str(conv_id) and _c.get("acao"):
+                    _acao = _c["acao"]
+    except Exception:
+        _acao = ""
     r = _jarbas.analisar(conv_id, {"nome": nome, "temperatura": temperatura,
                                    "origem": identidade, "identidade": identidade, "ce": ce,
-                                   "telefone": telefone, "_origem": "drawer"})
+                                   "telefone": telefone, "_origem": "drawer", "acao": _acao})
     if isinstance(r, dict):
         r["ce"] = ce
         try:  # 30/10: nota da abordagem (ficha viva) no drawer

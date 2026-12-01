@@ -202,7 +202,7 @@ _FERRAMENTA = {
             "valor_centavos": {"type": "integer"}, "vencimento": {"type": "string", "description": "AAAA-MM-DD"},
             "documento": {"type": "string", "description": "numero da NF ou titulo"},
             "linha_digitavel": {"type": "string"},
-            "credito_evento": {"type": "string", "enum": ["inclusao", "exclusao", "consulta", "nenhum"],
+            "credito_evento": {"type": "string", "enum": ["inclusao", "exclusao", "consulta", "relatorio", "nenhum"],
                                "description": "so para alertas de Serasa/Boa Vista/SPC/Quod sobre CPF ou CNPJ"},
             "credor_cnpj": {"type": "string", "description": "CNPJ do credor citado no alerta, so numeros"},
             "credor_nome": {"type": "string", "description": "nome do credor se o e-mail trouxer"},
@@ -220,6 +220,8 @@ Regras de legitimidade:
   oficial ("Saude do seu Negocio", "nova anotacao", "divida negativada", "divida excluida", "seu score mudou por divida",
   protesto, consulta ao CPF/CNPJ) e categoria "negativacao", legitimidade "real" e urgencia "imediata", MESMO quando a
   noticia e boa (divida excluida). Preencha credito_evento (inclusao/exclusao/consulta), credor_cnpj, credor_nome e titular.
+  O resumo mensal "Saude do seu Negocio" (score, numero de ocorrencias, alertas nao lidos) e credito_evento "relatorio",
+  urgencia "diaria"; ponha no resumo o score, as ocorrencias e os alertas.
   So sao propaganda as OFERTAS desses birôs (limpa nome, feirao, desconto, sabadao, planos, score gratis) sem alerta concreto.
 - Boleto: confira se o beneficiario bate com a empresa remetente e se o valor e o vencimento do boleto batem com o e-mail.
 Categorias urgentes (urgencia=imediata): processo, intimacao, citacao, notificacao extrajudicial, protesto em cartorio,
@@ -228,6 +230,10 @@ Contas a pagar e recebimentos normais: urgencia=diaria. Propaganda e golpe: urge
 - E normal o remetente NAO ser a DM Master: fornecedores, bancos, sistemas (Clinic Expert, Registro.br) e orgaos escrevem para ela.
   So classifique como golpe com evidencia concreta: SPF/DKIM/DMARC falhando, dominio do remetente diferente da empresa citada,
   beneficiario do boleto diferente da empresa, ou pedido de pagamento/senha por link estranho. Na duvida, use "duvidoso".
+- Lembrete AUTOMATICO de cobranca (Neofin, "lembrete@", "nao responda", consolidado de faturas) e urgencia "diaria", mesmo da Provincia.
+  So e "imediata" na disputa quando uma PESSOA escreveu (resposta, proposta, notificacao).
+- Aviso de atraso / pagamento em aberto de fornecedor e categoria "conta_pagar" (preencha fornecedor, valor, vencimento, NF).
+- Nota fiscal sem boleto tambem e "conta_pagar" (preencha fornecedor, valor, documento; vencimento so se estiver escrito).
 - Codigos de acesso, avisos de login novo/suspeito e convites de sistema sao categoria "outro" e urgencia "diaria".
 - FILTRO DE RELEVANCIA (o gestor quer so o que exige atencao dele): urgencia "ignorar" para tudo que e rotina sem acao:
   marketing de banco/operadora/concessionaria, dicas, "entenda sua conta", debito automatico, newsletters, pesquisas,
@@ -268,6 +274,76 @@ def _ce_get(path):
     rq = _ur.Request(CE + path, headers={"Authorization": "Bearer " + k, "User-Agent": UA, "Accept": "application/json"})
     with _ur.urlopen(rq, timeout=60) as r:
         return json.loads(r.read().decode("utf-8", "ignore") or "{}")
+
+def _ce_send(metodo, path, corpo):
+    k = (os.environ.get("CE_API_KEY") or "").strip()
+    rq = _ur.Request(CE + path, method=metodo, data=json.dumps(corpo).encode("utf-8"),
+                     headers={"Authorization": "Bearer " + k, "User-Agent": UA, "Accept": "application/json",
+                              "Content-Type": "application/json"})
+    with _ur.urlopen(rq, timeout=60) as r:
+        return json.loads(r.read().decode("utf-8", "ignore") or "{}")
+
+def _corpo_bill(person_uuid, cat_uuid, descricao, valor, emissao, venc, pm_id, conta_uuid):
+    return {"amount": int(valor), "emission_date": emissao[:10] + "T00:00:00-03:00", "person_uuid": person_uuid,
+            "financial_category_uuid": cat_uuid, "description": (descricao or "")[:180],
+            "payment_method": [{"amount": int(valor), "payment_method_id": pm_id, "financial_account_uuid": conta_uuid,
+                                "due_date": venc[:10] + "T00:00:00-03:00", "installments": 1}]}
+
+def aplicar_sugestao(sug_id):
+    """Grava no CE a correcao aprovada pelo Xandao (OK n). Devolve texto de confirmacao."""
+    db = _fw._get_db()
+    ref = db.collection(SUG).document(sug_id)
+    g = ref.get().to_dict() or {}
+    if g.get("status") != "pendente_aprovacao":
+        return "já estava %s" % (g.get("status") or "resolvida")
+    t, c = g.get("triagem") or {}, g.get("conferencia") or {}
+    r = c.get("resultado")
+    try:
+        if r in ("vencimento_divergente", "valor_divergente"):
+            b = _ce_get("/bills/" + c["conta_uuid"]); b = b.get("data", b)
+            parc = [x for pm in b.get("payment_methods") or [] for x in pm.get("parcels") or []]
+            if len(parc) != 1:
+                return "essa conta tem %d parcelas no CE, corrijo pelo navegador. Me avise aqui no chat" % len(parc)
+            pd = _ce_get("/parcels/" + parc[0]["uuid"]); pd = pd.get("data", pd)
+            novo_v = t.get("valor_centavos") if r == "valor_divergente" else b.get("amount")
+            novo_d = t.get("vencimento") if r == "vencimento_divergente" else parc[0]["due_date"][:10]
+            _ce_send("PUT", "/bills/" + b["uuid"], _corpo_bill(
+                b["person"]["uuid"], b["category"]["uuid"], b.get("description"), novo_v, b["emission_date"],
+                novo_d, pd["payment_method"]["id"], pd["financial_account"]["uuid"]))
+            feito = "%s corrigido no CE: %s, vence %s" % (c.get("fornecedor_ce") or t.get("fornecedor"), _brl(novo_v),
+                                                       dt.date.fromisoformat(novo_d[:10]).strftime("%d/%m"))
+        elif r == "nao_lancado" and c.get("person_uuid") and c.get("parcela_uuid"):
+            pd = _ce_get("/parcels/" + c["parcela_uuid"]); pd = pd.get("data", pd)   # modelo: ultima conta do fornecedor
+            desc = "%s%s" % (c.get("descricao") or t.get("fornecedor") or "", (" NF " + t["documento"]) if t.get("documento") else "")
+            _ce_send("POST", "/bills", _corpo_bill(
+                c["person_uuid"], c.get("categoria_uuid"), desc, t["valor_centavos"], _agora_sp().date().isoformat(),
+                t["vencimento"], pd["payment_method"]["id"], pd["financial_account"]["uuid"]))
+            feito = "%s lançado no CE: %s, vence %s" % (c.get("fornecedor_ce") or t.get("fornecedor"), _brl(t["valor_centavos"]),
+                                                     dt.date.fromisoformat(t["vencimento"][:10]).strftime("%d/%m"))
+        elif r == "fornecedor_novo":
+            return "%s não tem cadastro no CE e a API não cria fornecedor. Faço pelo navegador: me peça aqui no chat" % t.get("fornecedor")
+        else:
+            return "não sei aplicar esse caso automaticamente (%s). Vejo com você no chat" % r
+    except Exception as e:
+        ref.update({"erro_aplicar": repr(e)[:300]})
+        return "o CE recusou (%s). Nada foi gravado" % repr(e)[:120]
+    ref.update({"status": "aprovada", "aplicada_em": dt.datetime.utcnow().isoformat() + "Z"})
+    return "✅ " + feito
+
+def _ce_do_fornecedor(forn, dias=60):
+    """Parcelas em aberto do fornecedor no CE (para NF sem boleto / aviso de atraso)."""
+    hoje = _agora_sp().date()
+    out = []
+    try:
+        for c in _contas((hoje - dt.timedelta(days=90)).isoformat(), (hoje + dt.timedelta(days=dias)).isoformat()):
+            if _eh_receita(c) or not _mesmo_fornecedor(forn, (c.get("person") or {}).get("name") or c.get("description") or ""):
+                continue
+            for x in _parcelas(c):
+                if x.get("status") == "open" and x.get("due_date"):
+                    out.append((x["due_date"][:10], x.get("final_amount") or 0))
+    except Exception:
+        pass
+    return sorted(out)[:4]
 
 def _contas(ini, fim):
     out, p = [], 1
@@ -324,6 +400,7 @@ def conferir_ce(t):
         base["resultado"] = "nao_lancado"
         base["person_uuid"] = (c.get("person") or {}).get("uuid")
         base["categoria_uuid"] = (c.get("category") or {}).get("uuid")
+        base["fornecedor_ce"] = (c.get("person") or {}).get("name")
     return base
 
 def _fornecedor_existe(forn):
@@ -451,22 +528,49 @@ def _texto_urgente(doc, t):
 
 _TRAVA = threading.Lock()
 
+def _triagem_ok(t):
+    return bool(t.get("categoria") and t.get("legitimidade") and t.get("urgencia"))
+
+def _automatico(doc):
+    return bool(re.search(r"neofin|lembrete@|no-?reply|nao-?responda|naoresponda|noreply",
+                          ((doc.get("de") or "") + " " + (doc.get("responder_a") or "")).lower()))
+
+def _eh_urgente(doc, t):
+    """Alerta na hora so para o que nao pode esperar o relatorio (regra de 01/12)."""
+    if t.get("legitimidade") not in ("real", "duvidoso"):
+        return False
+    cat = t.get("categoria")
+    if cat == "negativacao":
+        return t.get("credito_evento") in ("inclusao", "exclusao", "consulta")
+    if cat == "disputa":
+        return not _automatico(doc)
+    if cat == "juridico":
+        return t.get("urgencia") == "imediata"
+    return False
+
+MAX_TENTATIVAS = 3
+
 def processar_pendentes(limite=15):
     if not LIGADO or not _TRAVA.acquire(blocking=False):
         return {"ok": False, "motivo": "desligado ou ja rodando"}
     try:
         db = _fw._get_db()
         feitos = 0
-        for snap in db.collection(COLL).where("status", "==", "novo").limit(limite).stream():
+        fila = list(db.collection(COLL).where("status", "==", "novo").limit(limite).stream())
+        fila += [s for s in db.collection(COLL).where("status", "==", "erro").limit(limite).stream()
+                 if (s.to_dict() or {}).get("tentativas", 0) < MAX_TENTATIVAS]
+        for snap in fila:
             doc = snap.to_dict() or {}
             try:
                 t = _triar(doc, MODELO_TRIAGEM)
-                if t.get("legitimidade") == "duvidoso":
+                if not _triagem_ok(t) or t.get("legitimidade") == "duvidoso":
                     t = _triar(doc, MODELO_DUVIDA)
                     t["modelo"] = MODELO_DUVIDA
+                if not _triagem_ok(t):
+                    raise RuntimeError("triagem incompleta: %s" % sorted(t.keys()))
                 t = _enriquecer_credor(doc, t)
                 conf = None
-                if t.get("categoria") == "conta_pagar" and t.get("legitimidade") == "real":
+                if t.get("categoria") == "conta_pagar" and t.get("legitimidade") in ("real", "duvidoso"):
                     conf = conferir_ce(t)
                     if conf.get("resultado") not in ("igual", "fora_da_conferencia", "dados_incompletos"):
                         db.collection(SUG).document(snap.id).set({
@@ -474,8 +578,7 @@ def processar_pendentes(limite=15):
                             "status": "pendente_aprovacao", "criado_em": dt.datetime.utcnow().isoformat() + "Z",
                             "drive": [a.get("drive_url") for a in doc.get("anexos") or [] if a.get("drive_url")]})
                 avisado = False
-                if (t.get("urgencia") == "imediata" and t.get("legitimidade") in ("real", "duvidoso")
-                        and t.get("categoria") in URGENTES):
+                if _eh_urgente(doc, t):
                     avisado = _enviar(_texto_urgente(doc, t))
                     if avisado:
                         ST["urgentes_enviados"] += 1
@@ -487,7 +590,9 @@ def processar_pendentes(limite=15):
                 snap.reference.update(upd)
                 feitos += 1
             except Exception as e:
-                snap.reference.update({"status": "erro", "erro": repr(e)[:300]})
+                n = (doc.get("tentativas") or 0) + 1
+                snap.reference.update({"status": "erro" if n < MAX_TENTATIVAS else "falhou", "tentativas": n,
+                                       "erro": repr(e)[:300], "processado_em": dt.datetime.utcnow().isoformat() + "Z"})
                 ST["erro"] = repr(e)[:200]
         ST["processados"] += feitos
         ST["ultimo_proc"] = _agora_sp().isoformat(timespec="minutes")
@@ -495,112 +600,220 @@ def processar_pendentes(limite=15):
     finally:
         _TRAVA.release()
 
-# ----------------------------------------------------------------- resumo diario 08h
-def montar_resumo():
-    hoje = _agora_sp().date()
-    contas = _contas((hoje - dt.timedelta(days=60)).isoformat(), (hoje + dt.timedelta(days=10)).isoformat())
-    pagar, vencidas, receber = [], [], []
-    for c in contas:
-        nome = (c.get("person") or {}).get("name") or c.get("description") or "?"
-        for x in _parcelas(c):
-            if x.get("status") != "open" or not x.get("due_date") or not (x.get("final_amount") or 0):
-                continue
-            dv = dt.date.fromisoformat(x["due_date"][:10])
-            linha = (dv, nome, x.get("final_amount") or 0)
-            if _eh_receita(c):
-                if hoje <= dv <= hoje + dt.timedelta(days=7):
-                    receber.append(linha)
-            elif dv < hoje:
-                vencidas.append(linha)
-            elif dv <= hoje + dt.timedelta(days=7):
-                pagar.append(linha)
-    db = _fw._get_db()
-    sugs = [s.to_dict() for s in db.collection(SUG).where("status", "==", "pendente_aprovacao").limit(30).stream()]
-
-    def bloco(titulo, linhas, limite=15):
-        if not linhas:
-            return "*%s:* nenhuma" % titulo
-        tot = sum(l[2] for l in linhas)
-        s = "*%s (%d · %s):*" % (titulo, len(linhas), _brl(tot))
-        for dv, nome, v in sorted(linhas)[:limite]:
-            s += "\n%s · %s · %s" % (dv.strftime("%d/%m"), nome[:40], _brl(v))
-        if len(linhas) > limite:
-            s += "\n(+%d)" % (len(linhas) - limite)
-        return s
-
-    partes = ["💰 *Financeiro do dia · %s*%s" % (hoje.strftime("%d/%m"), " (modo supervisionado)" if MODO == "sugestao" else ""),
-              bloco("Vencidas em aberto no CE", vencidas),
-              bloco("A pagar nos próximos 7 dias", pagar),
-              bloco("A receber nos próximos 7 dias (valores do CE)", receber, 8)]
-    if sugs:
-        s = "*Para você aprovar (%d):*" % len(sugs)
-        for g in sugs[:10]:
-            t, c = g.get("triagem") or {}, g.get("conferencia") or {}
-            r = c.get("resultado")
-            if r == "vencimento_divergente":
-                s += "\n%s · CE vence %s, boleto vence %s → corrigir?" % (c.get("fornecedor_ce") or t.get("fornecedor"), c.get("vencimento_ce"), t.get("vencimento"))
-            elif r == "valor_divergente":
-                s += "\n%s · CE %s, boleto %s → corrigir?" % (c.get("fornecedor_ce") or t.get("fornecedor"), _brl(c.get("valor_ce")), _brl(t.get("valor_centavos")))
-            elif r == "nao_lancado":
-                s += "\n%s · %s venc. %s não está no CE → lançar?" % (t.get("fornecedor"), _brl(t.get("valor_centavos")), t.get("vencimento"))
-            elif r == "fornecedor_novo":
-                s += "\n%s · fornecedor novo, cadastrar no CE" % t.get("fornecedor")
-        partes.append(s)
-    return "\n\n".join(partes)
-
-# 2a mensagem das 08h (pedido do Xandao 29/11): e-mails relevantes das ultimas 24h, separada para nao ficar longa
+# ----------------------------------------------------------------- relatorios 12h e 18h (01/12)
+# 12h: completo (insights, vencidas, a pagar/receber 7d, documentos, aprovacoes, e-mails).
+# 18h: so o que chegou desde as 12h; nao envia se nao houver nada. Urgente continua na hora.
 _GRUPOS = [("negativacao", "Negativações (Serasa, SPC, Boa Vista, Quod)"), ("juridico", "Jurídico"),
-           ("disputa", "Disputas em andamento"), ("conta_pagar", "Contas e boletos"),
-           ("recebimento", "Recebimentos"), ("banco", "Bancos"), ("orgao_publico", "Órgãos públicos"),
-           ("outro", "Acessos, sistemas e outros"), ("rotina", "Rotina (me diga o que posso tirar)")]
+           ("disputa", "Disputas em andamento"), ("recebimento", "Recebimentos"), ("banco", "Bancos"),
+           ("orgao_publico", "Órgãos públicos"), ("outro", "Acessos, sistemas e outros"),
+           ("rotina", "Rotina (me diga o que posso tirar)")]
 _CONTA_CURTA = {"dmmasterclinic": "DM", "dradayanemafra": "Dayane"}
-
 _CONTAS_ORDEM = [("dmmasterclinic", "📧 *dmmasterclinic@gmail.com*"), ("dradayanemafra", "📧 *dradayanemafra@gmail.com*")]
+_ultimo_mapa = [{}]
 
-def montar_resumo_emails(horas=24):
-    """Separado por conta de e-mail (pedido 29/11) e, dentro de cada conta, por assunto."""
-    hoje = _agora_sp().date()
-    desde = (dt.datetime.utcnow() - dt.timedelta(hours=horas)).isoformat()
+def _dm(d):
+    try:
+        return dt.date.fromisoformat((d or "")[:10]).strftime("%d/%m")
+    except Exception:
+        return d or "?"
+
+def _status_ce(t, conf):
+    c = conf or {}
+    r = c.get("resultado")
+    if r == "igual":
+        return "✅ já lançado no CE (vence %s%s)" % (_dm(c.get("vencimento_ce")), ", pago" if c.get("status_ce") == "paid" else "")
+    if r == "vencimento_divergente":
+        return "⚠️ CE vence %s, boleto vence %s" % (_dm(c.get("vencimento_ce")), _dm(t.get("vencimento")))
+    if r == "valor_divergente":
+        return "⚠️ CE %s, boleto %s" % (_brl(c.get("valor_ce")), _brl(t.get("valor_centavos")))
+    if r == "nao_lancado":
+        return "❌ não está no CE"
+    if r == "fornecedor_novo":
+        return "🆕 fornecedor sem cadastro no CE"
+    if r == "fora_da_conferencia":
+        return "⚖️ em disputa, fora do CE"
+    if r == "dados_incompletos":
+        abertos = _ce_do_fornecedor(t.get("fornecedor") or "")
+        if abertos:
+            return "📑 sem boleto no e-mail. No CE em aberto: " + "; ".join("%s %s" % (_dm(d), _brl(v)) for d, v in abertos)
+        return "📑 sem boleto no e-mail e nada em aberto desse fornecedor no CE"
+    return "❔ não conferido"
+
+def _linha_doc(e, t):
+    conta = _CONTA_CURTA.get((e.get("conta") or "").split("@")[0], e.get("conta") or "")
+    partes = [t.get("fornecedor") or (e.get("de") or "")[:40]]
+    if t.get("valor_centavos"):
+        partes.append(_brl(t["valor_centavos"]))
+    if t.get("vencimento"):
+        partes.append("vence " + _dm(t["vencimento"]))
+    if t.get("documento"):
+        partes.append("NF/doc " + str(t["documento"])[:20])
+    partes.append(conta)
+    return " · ".join(partes)
+
+def _insights(dados):
+    """Ate 5 pontos que o gestor precisa saber (Sonnet). Falha = sem bloco, nunca derruba o relatorio."""
+    try:
+        import anthropic
+        cli = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=1, timeout=60)
+        msg = cli.messages.create(model=MODELO_DUVIDA, max_tokens=700, system=(
+            "Voce e o braco direito financeiro do dono da DM Master Clinic (clinica em Barueri). Com os dados abaixo "
+            "(contas do Clinic Expert e documentos/e-mails que chegaram), aponte de 1 a 5 pontos que um gestor e empresario "
+            "precisa saber AGORA: dinheiro em risco, atraso com fornecedor, vencimento perto, reajuste, divergencia com o CE, "
+            "negativacao, algo fora do padrao. Cada ponto em 1 linha comecando com '• ', direto, com a acao sugerida. "
+            "Use so os dados recebidos, nao invente. Nao use travessao. Se nao houver nada relevante, responda apenas: NADA"),
+            messages=[{"role": "user", "content": json.dumps(dados, ensure_ascii=False, default=str)[:15000]}])
+        txt = "".join(getattr(b, "text", "") for b in msg.content).strip()
+        txt = txt.replace("—", ",").replace("–", ",")
+        return "" if not txt or txt.upper().startswith("NADA") else txt
+    except Exception as e:
+        ST["erro"] = "insights: %r" % e
+        return ""
+
+def montar_relatorio(completo=True, desde=None):
+    """Devolve (mensagem_financeiro, mensagem_emails, mapa). Mensagem vazia = nao enviar."""
+    agora = _agora_sp()
     db = _fw._get_db()
-    emails = [e.to_dict() for e in db.collection(COLL).where("processado_em", ">=", desde).limit(300).stream()]
-    golpes, por = {}, {}
+    if not desde:
+        desde = (dt.datetime.utcnow() - dt.timedelta(hours=24)).isoformat()
+    emails = [e.to_dict() for e in db.collection(COLL).where("processado_em", ">=", desde).limit(400).stream()]
     filtros = _filtros()
-    for e in emails:
+    sugs = {s.id: s.to_dict() for s in db.collection(SUG).where("status", "==", "pendente_aprovacao").limit(40).stream()}
+    docs, falhas, golpes, por = [], [], {}, {}
+    for e in sorted(emails, key=lambda x: x.get("data") or ""):
         t = e.get("triagem") or {}
         conta = (e.get("conta") or "outra").split("@")[0]
-        if t.get("legitimidade") == "golpe":
-            golpes[conta] = golpes.get(conta, 0) + 1
-            continue
-        if t.get("categoria") == "propaganda" or t.get("legitimidade") == "propaganda":
+        if e.get("status") in ("falhou", "erro"):
+            if e.get("status") == "falhou" or (e.get("tentativas") or 0) >= MAX_TENTATIVAS:
+                falhas.append(e)
             continue
         cat = t.get("categoria") or "outro"
         if cat == "interno":
             continue
+        if t.get("legitimidade") == "golpe":
+            golpes[conta] = golpes.get(conta, 0) + 1
+            continue
+        if cat == "conta_pagar":
+            docs.append(e)
+            continue
+        if cat == "propaganda" or t.get("legitimidade") == "propaganda":
+            continue
         if cat not in URGENTES and _cortado(e.get("de"), e.get("assunto"), filtros):
             continue
         if t.get("urgencia") == "ignorar" and cat not in URGENTES:
-            cat = "rotina"   # filtro frouxo (pedido 29/11): mostra, o Xandao diz o que tirar
+            cat = "rotina"
         por.setdefault(conta, {}).setdefault(cat, []).append((e, t))
-    partes = ["📬 *E-mails relevantes · %s (últimas %dh)*" % (hoje.strftime("%d/%m"), horas)]
+
     mapa, n = {}, 0
-    contas = [c for c, _ in _CONTAS_ORDEM] + [c for c in por if c not in dict(_CONTAS_ORDEM)]
-    for conta in contas:
-        cab = dict(_CONTAS_ORDEM).get(conta, "📧 *%s*" % conta)
+    # ---------- mensagem 1: financeiro
+    m1 = ["💰 *Financeiro · %s · %s*%s" % (agora.strftime("%d/%m"), "12h" if completo else "18h",
+                                         " (supervisionado)" if MODO == "sugestao" else "")]
+    blocos_fin, dados_ia = [], {"documentos": [], "aprovacoes": [], "emails": []}
+    if completo:
+        hoje = agora.date()
+        pagar, vencidas, receber = [], [], []
+        for c in _contas((hoje - dt.timedelta(days=60)).isoformat(), (hoje + dt.timedelta(days=10)).isoformat()):
+            nome = (c.get("person") or {}).get("name") or c.get("description") or "?"
+            for x in _parcelas(c):
+                if x.get("status") != "open" or not x.get("due_date") or not (x.get("final_amount") or 0):
+                    continue
+                dv = dt.date.fromisoformat(x["due_date"][:10])
+                linha = (dv, nome, x.get("final_amount") or 0)
+                if _eh_receita(c):
+                    if hoje <= dv <= hoje + dt.timedelta(days=7):
+                        receber.append(linha)
+                elif dv < hoje:
+                    vencidas.append(linha)
+                elif dv <= hoje + dt.timedelta(days=7):
+                    pagar.append(linha)
+
+        def bloco(titulo, linhas, limite=15):
+            if not linhas:
+                return "*%s:* nenhuma" % titulo
+            s = "*%s (%d · %s):*" % (titulo, len(linhas), _brl(sum(l[2] for l in linhas)))
+            for dv, nome, v in sorted(linhas)[:limite]:
+                s += "\n%s · %s · %s" % (dv.strftime("%d/%m"), nome[:40], _brl(v))
+            if len(linhas) > limite:
+                s += "\n(+%d)" % (len(linhas) - limite)
+            return s
+        blocos_fin = [bloco("Vencidas em aberto no CE", vencidas), bloco("A pagar nos próximos 7 dias", pagar),
+                      bloco("A receber nos próximos 7 dias (valores do CE)", receber, 8)]
+        dados_ia.update({"vencidas": [(d, nm, _brl(v)) for d, nm, v in sorted(vencidas)],
+                         "a_pagar_7d": [(d, nm, _brl(v)) for d, nm, v in sorted(pagar)]})
+    tem_ok = False
+    if docs:
+        s = "📄 *Documentos que chegaram (%d):*" % len(docs)
+        for e in docs:
+            t, conf = e.get("triagem") or {}, e.get("conferencia") or {}
+            n += 1
+            sid = "%s_%s" % (e.get("conta"), e.get("msg_id"))
+            sug = sid if sid in sugs else None
+            mapa[str(n)] = {"tipo": "doc", "sug": sug, "de": e.get("de") or "", "assunto": e.get("assunto") or "",
+                            "categoria": "conta_pagar", "conta": e.get("conta")}
+            st_ce = _status_ce(t, conf)
+            s += "\n\n*%d.* %s\n%s" % (n, _linha_doc(e, t), st_ce)
+            if t.get("resumo"):
+                s += "\n_%s_" % t["resumo"][:120]
+            link = next((a.get("drive_url") for a in e.get("anexos") or [] if a.get("drive_url")), None)
+            if link:
+                s += "\n📎 " + link
+            if sug:
+                tem_ok = True
+                s += "\n👉 *OK %d* grava no CE · *NÃO %d* descarta" % (n, n)
+            dados_ia["documentos"].append({"linha": _linha_doc(e, t), "ce": st_ce, "resumo": t.get("resumo")})
+        m1.append(s)
+    velhas = [(k, g) for k, g in sugs.items() if k not in {v.get("sug") for v in mapa.values()}]
+    if velhas:
+        s = "⏳ *Aprovações pendentes (%d):*" % len(velhas)
+        for k, g in velhas[:10]:
+            t, conf = g.get("triagem") or {}, g.get("conferencia") or {}
+            n += 1
+            tem_ok = True
+            mapa[str(n)] = {"tipo": "doc", "sug": k, "de": "", "assunto": "", "categoria": "conta_pagar", "conta": ""}
+            s += "\n*%d.* %s · %s\n👉 *OK %d* · *NÃO %d*" % (n, t.get("fornecedor") or "?", _status_ce(t, conf), n, n)
+            dados_ia["aprovacoes"].append({"fornecedor": t.get("fornecedor"), "ce": _status_ce(t, conf)})
+        m1.append(s)
+    if falhas:
+        s = "⚠️ *Não consegui ler (%d), confira na caixa:*" % len(falhas)
+        for e in falhas[:8]:
+            s += "\n• %s · %s · %s" % ((e.get("de") or "")[:40], (e.get("assunto") or "")[:60],
+                                       _CONTA_CURTA.get((e.get("conta") or "").split("@")[0], ""))
+        m1.append(s)
+    for conta, cats in por.items():
+        for cat, itens in cats.items():
+            if cat != "rotina":
+                dados_ia["emails"] += [{"conta": conta, "cat": cat, "resumo": t.get("resumo")} for _, t in itens[:10]]
+    if completo or docs or velhas or dados_ia["emails"]:
+        ins = _insights(dados_ia)
+        if ins:
+            m1.insert(1, "💡 *Atenção do gestor:*\n" + ins)
+    m1 += blocos_fin
+    if tem_ok:
+        m1.append("_Responda *OK* e o número para eu gravar no CE, ou *NÃO* e o número para descartar._")
+    msg1 = "\n\n".join(m1) if (completo or len(m1) > 1) else ""
+
+    # ---------- mensagem 2: e-mails
+    m2 = ["📬 *E-mails relevantes · %s*" % ("desde o último relatório" if completo else "desde as 12h")]
+    for conta in [c for c, _ in _CONTAS_ORDEM] + [c for c in por if c not in dict(_CONTAS_ORDEM)]:
         cats = por.get(conta) or {}
-        blocos = []
-        n_ini = n + 1
+        if not cats and not golpes.get(conta):
+            continue
+        blocos, n_ini = [], n + 1
         for cat, titulo in _GRUPOS:
             itens = cats.get(cat) or []
             if not itens:
                 continue
             s = "_%s (%d):_" % (titulo, len(itens))
-            for e, t in sorted(itens, key=lambda x: x[0].get("data") or "")[:10]:
+            for e, t in itens[:10]:
                 n += 1
-                mapa[str(n)] = {"de": e.get("de") or "", "assunto": e.get("assunto") or "", "categoria": cat,
-                                "conta": conta, "resumo": (t.get("resumo") or "")[:120]}
+                mapa[str(n)] = {"tipo": "email", "de": e.get("de") or "", "assunto": e.get("assunto") or "",
+                                "categoria": cat, "conta": conta, "resumo": (t.get("resumo") or "")[:120]}
                 if cat == "negativacao":
-                    ev = {"inclusao": "🔴 incluída", "exclusao": "🟢 excluída", "consulta": "🟡 consulta"}.get(t.get("credito_evento"), "⚠️")
-                    s += "\n%d. %s · %s%s" % (n, ev, _linha_credor(t), (" · " + t["titular"]) if t.get("titular") else "")
+                    if t.get("credito_evento") == "relatorio":
+                        s += "\n%d. 📊 %s" % (n, (t.get("resumo") or "")[:140])
+                    else:
+                        ev = {"inclusao": "🔴 incluída", "exclusao": "🟢 excluída", "consulta": "🟡 consulta"}.get(t.get("credito_evento"), "⚠️")
+                        s += "\n%d. %s · %s%s" % (n, ev, _linha_credor(t), (" · " + t["titular"]) if t.get("titular") else "")
                 else:
                     s += "\n%d. %s" % (n, (t.get("resumo") or e.get("assunto") or "")[:110])
             if len(itens) > 10:
@@ -608,14 +821,13 @@ def montar_resumo_emails(horas=24):
             blocos.append(s)
         if golpes.get(conta):
             blocos.append("_Golpes barrados:_ %d" % golpes[conta])
-        if n >= n_ini:   # lembrete no fim de cada conta, com numeros reais do bloco (pedido 29/11)
+        if n >= n_ini:
             ex = "%d" % n_ini if n == n_ini else "%d %d" % (n_ini, n)
             blocos.append("✂️ _Para remover, responda:_ *TIRAR %s*\n_Para desfazer:_ *VOLTAR %d*" % (ex, n_ini))
-        partes.append(cab + "\n" + ("\n\n".join(blocos) if blocos else "Nada relevante."))
+        m2.append(dict(_CONTAS_ORDEM).get(conta, "📧 *%s*" % conta) + "\n" + "\n\n".join(blocos))
+    msg2 = "\n\n".join(m2) if len(m2) > 1 else ""
     _ultimo_mapa[0] = mapa
-    return "\n\n".join(partes)
-
-_ultimo_mapa = [{}]
+    return msg1, msg2, mapa
 
 def _gravar_mapa():
     try:
@@ -624,19 +836,42 @@ def _gravar_mapa():
     except Exception as e:
         ST["erro"] = "mapa: %r" % e
 
-def enviar_resumo():
+def enviar_relatorio(completo=True):
     if not LIGADO:
         return {"ok": False, "motivo": "desligado"}
     try:
-        ok = _enviar(montar_resumo())
-        ok2 = _enviar(montar_resumo_emails())
-        if ok2:
+        db = _fw._get_db()
+        ref = db.collection(META).document("relatorio")
+        ult = (ref.get().to_dict() or {}).get("ultimo_em")
+        desde = ult or (dt.datetime.utcnow() - dt.timedelta(hours=24)).isoformat()
+        agora_utc = dt.datetime.utcnow().isoformat()
+        m1, m2, mapa = montar_relatorio(completo, desde)
+        ok1 = _enviar(m1) if m1 else True
+        ok2 = _enviar(m2) if m2 else True
+        if mapa:
             _gravar_mapa()
-        ST["ultimo_resumo"] = {"em": _agora_sp().isoformat(timespec="minutes"), "ok": ok, "ok_emails": ok2}
-        return {"ok": ok and ok2}
+        ref.set({"ultimo_em": agora_utc, "tipo": "12h" if completo else "18h"}, merge=True)
+        ST["ultimo_resumo"] = {"em": _agora_sp().isoformat(timespec="minutes"), "ok": ok1 and ok2,
+                               "enviou": [bool(m1), bool(m2)]}
+        return {"ok": ok1 and ok2}
     except Exception as e:
         ST["erro"] = repr(e)[:200]
         return {"ok": False, "erro": repr(e)[:200]}
+
+def enviar_resumo():          # compatibilidade
+    return enviar_relatorio(True)
+
+def _comandos_job():
+    """Pedidos feitos pelo Jarbas via Firestore (fin_meta/comandos), sem precisar do segredo do Render."""
+    try:
+        ref = _fw._get_db().collection(META).document("comandos")
+        c = ref.get().to_dict() or {}
+        if c.get("enviar_relatorio"):
+            ref.set({"enviar_relatorio": None, "ultimo": dt.datetime.utcnow().isoformat() + "Z"}, merge=True)
+            processar_pendentes()
+            enviar_relatorio(c["enviar_relatorio"] != "18h")
+    except Exception as e:
+        ST["erro"] = "comandos: %r" % e
 
 # ----------------------------------------------------------------- rotas de gestao (segredo do Render)
 @router.get("/financeiro/status")
@@ -650,7 +885,8 @@ def rota_previa(x_idm_secret: str = Header(default="")):
     if not _admin(x_idm_secret):
         raise HTTPException(status_code=401, detail="unauthorized")
     try:
-        return {"texto": montar_resumo(), "texto_emails": montar_resumo_emails()}
+        m1, m2, _ = montar_relatorio(True)
+        return {"texto": m1, "texto_emails": m2}
     except Exception as e:
         return JSONResponse({"erro": repr(e)[:300]}, status_code=200)
 
@@ -661,7 +897,7 @@ def rota_processar(x_idm_secret: str = Header(default="")):
     return processar_pendentes()
 
 # ----------------------------------------------------------------- TIRAR / VOLTAR pelo WhatsApp (29/11)
-_RX_CMD = re.compile(r"^\s*(tirar|tira|remover|remove|voltar|volta)\b[\s:]*([\d\s,;e]+)$", re.I)
+_RX_CMD = re.compile(r"^\s*(tirar|tira|remover|remove|voltar|volta|ok|aprovar|aprovo|n[aã]o|descartar|recusar)\b[\s:]*([\d\s,;e]+)$", re.I)
 
 def _regra_para(item):
     """Decide a regra de corte de um item: remetente inteiro ou so aquele tipo de assunto."""
@@ -678,7 +914,9 @@ def aplicar_comando(txt):
     m = _RX_CMD.match(txt or "")
     if not m:
         return None
-    acao = "tirar" if m.group(1).lower().startswith(("tir", "rem")) else "voltar"
+    w = m.group(1).lower()
+    acao = "tirar" if w.startswith(("tir", "rem")) else "voltar" if w.startswith("vol") else \
+        "ok" if w.startswith(("ok", "apr")) else "nao"
     nums = re.findall(r"\d+", m.group(2))
     db = _fw._get_db()
     mapa_ref = db.collection(META).document("resumo_numeros")
@@ -691,6 +929,16 @@ def aplicar_comando(txt):
         it = mapa.get(k)
         if not it:
             linhas.append("⚠️ %s: não achei esse número no último relatório" % k)
+            continue
+        if acao in ("ok", "nao"):
+            if not it.get("sug"):
+                linhas.append("ℹ️ %s: não há nada para gravar no CE nesse item" % k)
+            elif acao == "ok":
+                linhas.append("%s: %s" % (k, aplicar_sugestao(it["sug"])))
+            else:
+                db.collection(SUG).document(it["sug"]).update({"status": "recusada",
+                                                               "recusada_em": dt.datetime.utcnow().isoformat() + "Z"})
+                linhas.append("❌ %s: descartado, nada muda no CE" % k)
             continue
         if acao == "tirar":
             if it.get("categoria") in URGENTES:
@@ -732,7 +980,7 @@ def hook_tirar(ccs):
         for m in ms:
             r = aplicar_comando((m.get("texto") or "").strip())
             if r:
-                _enviar("✂️ *Relatório de e-mails*\n" + r)
+                _enviar("🤖 *Jarbas financeiro*\n" + r)
     except Exception as e:
         ST["erro"] = "tirar: %r" % e
 
@@ -791,5 +1039,7 @@ def iniciar(sched):
         print("[financeiro] hook tirar:", repr(e)[:100], flush=True)
     sched.add_job(lambda: processar_pendentes() if _agora_sp().hour >= 6 else None,
                   "interval", minutes=5, max_instances=1, coalesce=True)
-    sched.add_job(enviar_resumo, "cron", hour=8, minute=0)
-    print("[financeiro] ligado (triagem 5 min 06h-23h59, resumo 08h00, modo=%s)" % MODO, flush=True)
+    sched.add_job(lambda: enviar_relatorio(True), "cron", hour=12, minute=0, max_instances=1)
+    sched.add_job(lambda: enviar_relatorio(False), "cron", hour=18, minute=0, max_instances=1)
+    sched.add_job(_comandos_job, "interval", minutes=2, max_instances=1, coalesce=True)
+    print("[financeiro] ligado (triagem 5 min, relatorios 12h e 18h, modo=%s)" % MODO, flush=True)

@@ -383,6 +383,10 @@ def _api_interna_all(path, cap_pages=30):
         pg += 1
     return out, None
 
+# 01/12: estado REAL da leitura do CRM. ao_vivo=False quando a API interna falhou e o painel esta usando o
+# mapa salvo (foto antiga). O painel e o /gate mostram isso; nunca mais "Ao vivo" com dado congelado.
+CRM_VIVO = {"ao_vivo": None, "erro": None, "checado_em": None, "ultimo_ok": None, "congelado_desde": None}
+
 def _indice_ce():
     # Oportunidades pela API INTERNA do CRM: traz customer.phone de TODO contato (lead incluso).
     # A API oficial so devolve patient{uuid,name} SEM telefone, e lead nao vive em /patients -> por isso falhava.
@@ -421,6 +425,10 @@ def _indice_ce():
     # Resiliencia: se a API interna falhou/veio vazia (app_jwt expirou), usa o ULTIMO mapa salvo;
     # se veio cheia, PERSISTE o mapa (sobrevive a restart e a expiracao do token; o webhook o mantem vivo).
     usou_mapa = False
+    salvo_em = None
+    if err and _OPP_POR_FONE:
+        # 01/12: leitura PARCIAL (caiu no meio da paginacao) nao vale: descarta e usa o mapa salvo inteiro
+        _OPP_POR_FONE.clear(); _COMPROU_FONE.clear()
     if not _OPP_POR_FONE:
         try:
             mp = fw.get_crm_map()
@@ -430,6 +438,7 @@ def _indice_ce():
                 for _f in (mp.get("comprou") or []):
                     _COMPROU_FONE.add(_f)
                 usou_mapa = True
+                salvo_em = mp.get("_salvo_em")
         except Exception as _em:
             print("[indice] erro ao carregar mapa salvo:", _em)
     else:
@@ -437,6 +446,13 @@ def _indice_ce():
             fw.save_crm_map({"fones": _OPP_POR_FONE, "comprou": list(_COMPROU_FONE)})
         except Exception:
             pass
+    _agora = int(time.time())
+    if usou_mapa or err:
+        CRM_VIVO.update({"ao_vivo": False, "erro": err or "vazio", "checado_em": _agora,
+                         "congelado_desde": salvo_em or CRM_VIVO.get("ultimo_ok")})
+    else:
+        CRM_VIVO.update({"ao_vivo": True, "erro": None, "checado_em": _agora, "ultimo_ok": _agora,
+                         "congelado_desde": None})
     diag = {"fonte": ("mapa_salvo" if usou_mapa else "api_interna"), "opps": len(opps), "opp_com_fone": match,
             "fones_distintos": len(_OPP_POR_FONE), "compraram_fones": len(_COMPROU_FONE),
             "opp_nomes_n": len(_OPP_NOMES), "erro_interna": err, "usou_mapa_salvo": usou_mapa}
@@ -556,7 +572,8 @@ def verificar_gate():
     min_fones = int(os.environ.get("GATE_MIN_FONES", "120"))
     passou = (fones >= min_fones) and (len(_COMPROU_FONE) > 0) and (opps_total >= min_fones)
     return {"passou": passou, "fones_com_opp": fones, "opps_total": opps_total,
-            "compraram": len(_COMPROU_FONE), "min_exigido": min_fones}
+            "compraram": len(_COMPROU_FONE), "min_exigido": min_fones,
+            "crm_ao_vivo": CRM_VIVO.get("ao_vivo"), "crm_congelado_desde": CRM_VIVO.get("congelado_desde")}
 
 
 def rodar_cruzamento(max_msg=130):

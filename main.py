@@ -1180,7 +1180,19 @@ def _rodar_termometro(motivo="poll"):
             baldes[_k].sort(key=lambda x: (x.get("em_dia", False), x.get("pendencia") != "Lead esperando resposta",
                                            "" if not x.get("lt") else "~" + "".join(chr(255 - ord(ch)) for ch in x["lt"])))
         try:   # 26/11: fila sem dona entra no "Atencao agora"
-            _fl = (__import__("firebase_writer")._get_db().collection("escuta_fila").document("atual").get().to_dict() or {}).get("itens") or []
+            _fdoc = __import__("firebase_writer")._get_db().collection("escuta_fila").document("atual").get().to_dict() or {}
+            _fl = _fdoc.get("itens") or []
+            # 01/12: fila velha (donos sem ler o CRM) NAO vira lista de "sem dona": vira 1 aviso de dado congelado
+            try:
+                _fg = _dtm.datetime.fromisoformat(str(_fdoc.get("gerado_em"))[:19])
+                _fidade = (_sp_now().replace(tzinfo=None) - _fg).total_seconds() / 60.0
+            except Exception:
+                _fidade = 9999
+            if _fidade > 20:
+                atencao.insert(0, {"conv": None, "nome": "⛔ Fila de donos CONGELADA", "telefone": "", "grupo": "fila",
+                                   "problema": "Sem leitura do CRM desde %s. A lista de leads sem dona volta quando a Senha IDM for renovada." % str(_fdoc.get("gerado_em") or "?").replace("T", " ")[:16],
+                                   "dono": "Sistema"})
+                _fl = []
             for _x in _fl:
                 _m = _x.get("min_na_fila") or 0
                 if _m >= 15:
@@ -1204,6 +1216,7 @@ def _rodar_termometro(motivo="poll"):
                                       for _l in baldes[_b] if _l.get("vazamento") and not _l.get("escalado")),
                "alertas": alertas, "pendentes": pendentes, "fora_do_termometro": fora, "atencao": atencao,
                "cracha": {k: __import__("firebase_writer").token_info().get(k) for k in ("expira_em_horas", "vencido", "nivel")},
+               "crm": dict(_cruz.CRM_VIVO),
                "fonte_lista": getattr(_cruz, "_FONTE_ULTIMA", None),
                "regras": {"quente_ate_dias": TERM_DIAS_QUENTE, "morno_ate_dias": TERM_DIAS_MORNO},
                "agenda": {"n": _cruz._AGENDA.get("n"), "erro": _cruz._AGENDA.get("erro")}, **baldes}
@@ -2289,10 +2302,59 @@ try:
 except Exception:
     pass
 
+def _vigia_senha_idm():
+    """01/12: a Senha IDM (app_jwt) foi recusada por ~20h sem aviso no WhatsApp (so o crachá tinha aviso).
+    A cada 10 min (06h-23h59) testa a API interna do CE. 2 falhas seguidas = WhatsApp do Xandao na hora,
+    repete a cada 3 h enquanto seguir quebrada; quando voltar, avisa que voltou."""
+    agora = _sp_now()
+    if agora.hour < 6:
+        return
+    try:
+        db = _fw._get_db()
+        ref = db.collection("escuta_alertas").document("senha_idm")
+        st = ref.get().to_dict() or {}
+        _, err = _cruz._api_interna_all("api/crm/opportunity?per_page=1", cap_pages=1)
+        iso = agora.isoformat(timespec="seconds")
+        if not err:
+            if st.get("avisado_em"):
+                _diario.enviar("✅ Jarbas: a Senha IDM voltou a funcionar. Abertura de oportunidade, donos, CRM e vendas do painel voltaram a ler ao vivo.")
+            ref.set({"falhas": 0, "ok_em": iso, "erro": None, "avisado_em": None, "desde": None})
+            return
+        falhas = int(st.get("falhas") or 0) + 1
+        desde = st.get("desde") or iso
+        upd = {"falhas": falhas, "erro": err, "desde": desde, "ultima_falha": iso}
+        ult = st.get("avisado_em")
+        repetir = True
+        if ult:
+            try:
+                repetir = (agora - dt.datetime.fromisoformat(ult)).total_seconds() >= 3 * 3600
+            except Exception:
+                repetir = True
+        if falhas >= 2 and repetir:
+            txt = ("🚨 Jarbas: o Clinic Expert está recusando a Senha IDM (%s) desde %s. PARADO: abertura automática de oportunidade, "
+                   "troca de dono, leitura do CRM e de vendas (o painel mostra CONGELADO). "
+                   "Ação: no notebook, abra o navegador do app Claude (Ctrl+Shift+B), entre no Clinic Expert com o usuário Jarbas IDM "
+                   "e peça ao Jarbas para renovar a Senha IDM. Sem notebook: Atalho Renovar IDM no iPhone, perfil Jarbas do Safari."
+                   % (err, desde.replace("T", " ")[:16]))
+            r = _diario.enviar(txt)
+            upd["avisado_em"] = iso
+            upd["aviso_ok"] = r.get("ok")
+        ref.set(upd, merge=True)
+    except Exception as e:
+        print("[senha_idm] vigia erro:", repr(e)[:120], flush=True)
+
+@app.get("/senha_idm_status")
+def senha_idm_status():
+    try:
+        return _fw._get_db().collection("escuta_alertas").document("senha_idm").get().to_dict() or {}
+    except Exception as e:
+        return {"erro": repr(e)[:120]}
+
 @app.on_event("startup")
 def _passo4_start():
     try:
         if _coletor._SCHED is not None:
+            _coletor._SCHED.add_job(_vigia_senha_idm, "interval", minutes=10)
             _coletor._SCHED.add_job(_aviso_cracha_whatsapp, "cron", hour="9,13,18", minute=5)
     except Exception as e:
         print("[passo4] start erro:", e, flush=True)

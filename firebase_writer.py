@@ -141,7 +141,10 @@ def get_crm_map():
         if d.exists:
             raw = d.to_dict().get("json")
             if raw:
-                return _j.loads(raw)
+                out = _j.loads(raw)
+                if isinstance(out, dict):
+                    out["_salvo_em"] = d.to_dict().get("atualizado_em")   # 01/12: painel mostra "congelado desde"
+                return out
     except Exception as e:
         print("[crmmap] erro leitura:", e)
     return None

@@ -124,6 +124,38 @@ def _renomeia(pid, novo):
     _req("PUT", "person/lead/%s" % pid, b)
     return (_req("GET", "person/lead/%s" % pid) or {}).get("name") == novo
 
+_PESSOA2SELLER = {10210062: 96854, 10928070: 103957}   # pessoa (orcamento) -> vendedora (oportunidade): Julia, Isadora
+_NOME_SELLER = {96854: "julia ignácio", 103957: "isadora rodrigues santos"}
+_GANHO_CACHE = {}   # uuid -> (ts, resultado): confere cada Ganho no maximo 1x a cada 6 h
+
+def _ganho_confere(o, cust, f10):
+    """01/12: Ganho no nome da fila. Vale a vendedora do ORCAMENTO da oportunidade (nao o provisorio).
+    Bate com Julia/Isadora -> passa a oportunidade para ela. Senao -> pendente para o Xandao decidir."""
+    import time as _t
+    u = o.get("uuid")
+    c = _GANHO_CACHE.get(u)
+    if c and _t.time() - c[0] < 6 * 3600:
+        return c[1] if not c[1].get("trocou") else {}
+    res = {}
+    base = {"opp": u, "nome": cust.get("name"), "fone": f10, "criada": str(o.get("created_at"))[:10]}
+    try:
+        qid = o.get("sale_quote_id")
+        q = _req("GET", "sales-quotes/" + qid) if qid else None
+        if not isinstance(q, dict) or q.get("description") == "AGUARDANDO QUALIFICAÇÃO DO LEAD":
+            res = {"pendente": dict(base, motivo="sem orçamento real vinculado à oportunidade")}
+        else:
+            sid = _PESSOA2SELLER.get(q.get("seller_person_id"))
+            if sid:
+                res = {"trocou": _troca_dono(o, sid), "para": _NOME_SELLER[sid], "orcamento": qid}
+                if not res["trocou"]:
+                    res = {"pendente": dict(base, motivo="troca de dono não confirmou no CE")}
+            else:
+                res = {"pendente": dict(base, motivo="orçamento sem Julia ou Isadora como vendedora", orcamento=qid)}
+    except Exception as e:
+        res = {"pendente": dict(base, motivo="erro ao ler orçamento: %s" % repr(e)[:80])}
+    _GANHO_CACHE[u] = (_t.time(), res)
+    return res
+
 def _parse(iso):
     try:
         x = dt.datetime.fromisoformat(str(iso).replace("Z", "+00:00")[:19])
@@ -144,7 +176,7 @@ def rodar(motivo="poll"):
             s = o.get("seller") or {}
             if isinstance(s, dict) and s.get("name") and o.get("seller_id") and o.get("seller_id") != FILA_ID:
                 mapa[s["name"].strip().lower()] = o["seller_id"]
-        log, fila, trocas, nomes = [], [], 0, 0
+        log, fila, trocas, nomes, ganho_pend = [], [], 0, 0, []
         for o in opps or []:
             pipe = (o.get("pipeline_name") or (o.get("pipeline") or {}).get("name") or "").upper()
             if not pipe.startswith(PIPES) or o.get("is_discarded"):
@@ -172,6 +204,19 @@ def rodar(motivo="poll"):
                     log.append({"tipo": "orcamento_erro", "opp": o["uuid"], "erro": repr(e)[:120]})
             if o.get("seller_id") != FILA_ID:
                 continue
+            # 01/12 (Xandao): fila = SO oportunidade em andamento. Perdido e Desqualificado ficam onde estao
+            # (fora da fila, sem trocar dono). Ganho: o dono tem que BATER com a vendedora do orcamento.
+            etapa = (o.get("stage") or {}).get("name") if isinstance(o.get("stage"), dict) else (o.get("stage") or "")
+            if not _cruz.opp_viva(pipe, etapa) and not (pipe.startswith("REATIV") and not str(etapa).lower().startswith(("perdido", "desqualific", "ganho"))):
+                if str(etapa).lower().startswith("ganho"):
+                    r_g = _ganho_confere(o, cust, f10)
+                    if r_g.get("trocou"):
+                        trocas += 1
+                        log.append({"tipo": "dono_ganho", "opp": o["uuid"], "nome": cust.get("name"), "fone": f10,
+                                    "para": r_g.get("para"), "orcamento": r_g.get("orcamento")})
+                    elif r_g.get("pendente"):
+                        ganho_pend.append(r_g["pendente"])
+                continue
             sid = _quem_atendeu(db, f10, o.get("created_at"), mapa) if f10 else None
             if sid and trocas < MAX_TROCAS:
                 try:
@@ -188,7 +233,8 @@ def rodar(motivo="poll"):
             fila.append({"opp": o["uuid"], "nome": cust.get("name"), "fone": f10, "telefone": ph, "pipeline": pipe,
                          "etapa": (o.get("stage") or {}).get("name"), "min_na_fila": mins,
                          "criada": str(o.get("created_at"))})
-        db.collection("escuta_fila").document("atual").set({"itens": fila, "gerado_em": agora.isoformat(timespec="seconds")})
+        db.collection("escuta_fila").document("atual").set({"itens": fila, "gerado_em": agora.isoformat(timespec="seconds"),
+                                                            "ganho_sem_vendedora": ganho_pend})
         if log:
             ref = db.collection("escuta_donos").document(agora.date().isoformat())
             s = ref.get()

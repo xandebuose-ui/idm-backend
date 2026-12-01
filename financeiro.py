@@ -91,9 +91,21 @@ def _apelidos():
     _CACHE_AP.update(em=agora, v=a)
     return a
 
+# palavras que aparecem em nome de muita empresa e nao identificam ninguem
+_GENERICAS = set("""comercio comercial servicos servico brasil distribuidora materiais material industria importacao exportacao
+assistencia saude plano planos medicina medica odontologia fabricante empreendimentos participacoes participacoes produtos
+equipamentos solucoes tecnologia grupo administradora sociedade credito financiamento investimento holding nacional
+cia companhia associacao clinica centro artigos atacado varejo transportes logistica""".split())
+
 def _mesmo_fornecedor(a, b):
+    """01/12: 'AMIL ASSISTENCIA ME' x 'Amil Plano de Saude' nao batia (so 1 palavra em comum). Agora basta uma
+    palavra distintiva em comum (marca), ignorando as genericas."""
     ta, tb = set(_apelido(a).split()), set(_apelido(b).split())
-    return bool(ta and tb and (ta <= tb or tb <= ta or len(ta & tb) >= 2))
+    if not (ta and tb):
+        return False
+    if ta <= tb or tb <= ta or len(ta & tb) >= 2:
+        return True
+    return any(len(w) >= 4 and w not in _GENERICAS for w in ta & tb)
 
 def _brl(centavos):
     v = (centavos or 0) / 100.0
@@ -204,6 +216,7 @@ _FERRAMENTA = {
             "fornecedor": {"type": "string"}, "cnpj": {"type": "string"},
             "valor_centavos": {"type": "integer"}, "vencimento": {"type": "string", "description": "AAAA-MM-DD"},
             "documento": {"type": "string", "description": "numero da NF ou titulo"},
+            "itens": {"type": "string", "description": "o que foi comprado ou qual servico, curto (ex.: 80 rolos de taping KinesioClinical; aluguel sala 805 dez/26)"},
             "linha_digitavel": {"type": "string"},
             "credito_evento": {"type": "string", "enum": ["inclusao", "exclusao", "consulta", "relatorio", "nenhum"],
                                "description": "so para alertas de Serasa/Boa Vista/SPC/Quod sobre CPF ou CNPJ"},
@@ -643,7 +656,16 @@ def _status_ce(t, conf):
     c = conf or {}
     r = c.get("resultado")
     if r == "igual":
-        return "✅ já lançado no CE (vence %s%s)" % (_dm(c.get("vencimento_ce")), ", pago" if c.get("status_ce") == "paid" else "")
+        stc = c.get("status_ce")
+        if stc == "paid":
+            return "✅ lançado no CE e já pago (vence %s)" % _dm(c.get("vencimento_ce"))
+        try:
+            atrasada = stc == "late" or dt.date.fromisoformat((c.get("vencimento_ce") or "")[:10]) < _agora_sp().date()
+        except Exception:
+            atrasada = stc == "late"
+        if atrasada:
+            return "⏰ lançado no CE, VENCIDO em %s e ainda em aberto (não pago)" % _dm(c.get("vencimento_ce"))
+        return "✅ lançado no CE, em aberto, vence %s" % _dm(c.get("vencimento_ce"))
     if r == "vencimento_divergente":
         return "⚠️ CE vence %s, boleto vence %s" % (_dm(c.get("vencimento_ce")), _dm(t.get("vencimento")))
     if r == "valor_divergente":
@@ -780,6 +802,8 @@ def montar_relatorio(completo=True, desde=None):
                             "categoria": "conta_pagar", "conta": e.get("conta")}
             st_ce = _status_ce(t, conf)
             s += "\n\n*%d.* %s\n%s" % (n, _linha_doc(e, t), st_ce)
+            if t.get("itens"):
+                s += "\n📦 %s" % t["itens"][:120]
             if t.get("resumo"):
                 s += "\n_%s_" % t["resumo"][:120]
             link = next((a.get("drive_url") for a in e.get("anexos") or [] if a.get("drive_url")), None)
@@ -800,8 +824,9 @@ def montar_relatorio(completo=True, desde=None):
             tem_ok = True
             mapa[str(n)] = {"tipo": "doc", "sug": k, "de": e.get("de") or "", "assunto": e.get("assunto") or "",
                             "categoria": "conta_pagar", "conta": e.get("conta")}
-            s += "\n\n*%d.* %s\n%s\n_%s_\nVeio de: %s (%s, %s)" % (
-                n, _linha_doc(e or {"conta": ""}, t), _status_ce(t, conf), (t.get("resumo") or "")[:160],
+            s += "\n\n*%d.* %s\n%s%s\n_%s_\nVeio de: %s (%s, %s)" % (
+                n, _linha_doc(e or {"conta": ""}, t), _status_ce(t, conf),
+                ("\n📦 " + t["itens"][:120]) if t.get("itens") else "", (t.get("resumo") or "")[:160],
                 (e.get("de") or "?")[:50], (e.get("assunto") or "")[:50], _dm(e.get("data")))
             link = next(iter(g.get("drive") or []), None)
             if link:

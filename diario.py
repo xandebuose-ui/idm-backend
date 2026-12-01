@@ -375,6 +375,8 @@ def gerar(dia=None, gravar=True):
     if c:
         T.append("")
         T.append("*🌡️ Termômetro agora*")
+        if c.get("responder_agora"):
+            T.append("%d · Responder agora (%d há +15 min)" % (c.get("responder_agora", 0), c.get("quente_escalados", 0)))
         T.append("%d · Quentes" % c.get("quente", 0))
         T.append("%d · Mornos" % c.get("morno", 0))
         T.append("%d · Frios" % c.get("frio", 0))

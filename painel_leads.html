@@ -129,6 +129,7 @@ footer{margin:28px 0 14px;font-size:.76rem;color:var(--muted);text-align:center}
   <section>
     <div class="sec-head"><h2>Termômetro de leads</h2><span class="hint">clique num grupo pra ver quem está nele e a análise do Jarbas</span></div>
     <div class="therm">
+      <button class="tcard hot" id="t_resp" style="grid-column:1/-1" onclick="openGroup('responder_agora')"><div class="top"><span class="pill hot">🚨 Responder agora</span></div><div class="num" id="n_resp">—</div><div class="pend" id="p_resp"></div><div class="def">Lead mandou mensagem e ainda não respondemos. Responda primeiro. Sem resposta em 15 min no horário comercial, ele aparece também em Quente.</div><div class="open-h">Ver leads ›</div></button>
       <button class="tcard hot" id="t_quente" onclick="openGroup('quente')"><div class="top"><span class="pill hot">🔥 Quente</span></div><div class="num" id="n_quente">—</div><div class="pend" id="p_quente"></div><div class="def">Deu um passo concreto: pediu horário ou aceitou a Avaliação. Conversa de até 3 dias.</div><div class="open-h">Ver leads ›</div></button>
       <button class="tcard warm" id="t_morno" onclick="openGroup('morno')"><div class="top"><span class="pill warm">🌤️ Morno</span></div><div class="num" id="n_morno">—</div><div class="pend" id="p_morno"></div><div class="def">Tem interesse real, mas não pediu horário. Até 10 dias.</div><div class="open-h">Ver leads ›</div></button>
       <button class="tcard cold" id="t_frio" onclick="openGroup('frio')"><div class="top"><span class="pill cold">❄️ Frio</span></div><div class="num" id="n_frio">—</div><div class="pend" id="p_frio"></div><div class="def">Só pegou informação e parou, ou mais de 10 dias. Dá pra resgatar.</div><div class="open-h">Ver leads ›</div></button>
@@ -173,8 +174,8 @@ async function api(path,opt){opt=opt||{};
 function semLogin(st){const u=document.getElementById('upd');if(u)u.textContent=(st===403?'Seu usuário não tem acesso ao Painel de Leads.':'Faça login no app IDM para ver o painel.');}
 const E=id=>document.getElementById(id);
 const esc=s=>(s==null?'':String(s)).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-const LABEL={quente:'🔥 Quente',morno:'🌤️ Morno',frio:'❄️ Frio',cross_sell:'💰 Cross-sell',operacional:'⚙️ Operacional',revisar:'🔁 Revisar',agendado:'📅 Agendados'};
-const GRUPOS=['quente','morno','frio','cross_sell','operacional','agendado','revisar','pendente'];
+const LABEL={responder_agora:'🚨 Responder agora',quente:'🔥 Quente',morno:'🌤️ Morno',frio:'❄️ Frio',cross_sell:'💰 Cross-sell',operacional:'⚙️ Operacional',revisar:'🔁 Revisar',agendado:'📅 Agendados'};
+const GRUPOS=['responder_agora','quente','morno','frio','cross_sell','operacional','agendado','revisar','pendente'];
 let DATA={},VIEW={},EU={};
 function acha(conv){for(const g of GRUPOS){const a=DATA[g]||[];for(const l of a){if(String(l.conv)===String(conv))return [g,l];}}return [null,null];}
 async function carrega(){
@@ -185,9 +186,9 @@ async function carrega(){
     E('alertas').dataset.cr=(cr.vencido?'<div class=alertbar>⛔ Crachá da CliniChat VENCIDO: nada novo entra no painel até renovar.</div>':((cr.expira_em_horas!=null&&cr.expira_em_horas<=72)?'<div class=alertbar>⚠ Crachá da CliniChat vence em '+Math.floor(cr.expira_em_horas)+' h. Avise o Xandão para renovar.</div>':''));
     const at=x.atencao||[];
     E('atencao').innerHTML=at.length?('<div class=atn><h3>🚨 Atenção agora ('+at.length+')</h3>'+at.map(a=>'<button onclick="openLead(\''+a.grupo+'\',\''+esc(a.conv)+'\')"><b>'+esc(a.nome||'(sem nome)')+'</b><span class=pb>'+esc(a.problema)+'</span><span class=dn>'+esc(String(a.dono||'sem dono').split(' ')[0])+'</span></button>').join('')+'</div>'):'';
-    E('n_quente').textContent=c.quente||0;E('n_morno').textContent=c.morno||0;E('n_frio').textContent=c.frio||0;E('n_cross').textContent=c.cross_sell||0;
+    E('n_resp').textContent=c.responder_agora||0;{const ne=c.quente_escalados||0;E('p_resp').textContent=ne?('⏰ '+ne+' sem resposta há mais de 15 min'):((c.responder_agora||0)?'':'✓ ninguém esperando');E('p_resp').style.color=ne?'':'#2e8b57';}E('n_quente').textContent=c.quente||0;E('n_morno').textContent=c.morno||0;E('n_frio').textContent=c.frio||0;E('n_cross').textContent=c.cross_sell||0;
     E('n_op').textContent=c.operacional||0;E('n_rev').textContent=c.revisar||0;E('n_ag').textContent=c.agendado||0;
-    const pd=x.pendentes||{};[['quente','quente'],['morno','morno'],['frio','frio'],['cross','cross_sell']].forEach(([id,k])=>{const n=pd[k]||0;E('p_'+id).textContent=n?('⚠ '+n+' precisa'+(n>1?'m':'')+' de ação'):'✓ todos em dia';E('p_'+id).style.color=n?'':'#2e8b57';});
+    const pd=x.pendentes||{};[['quente','quente'],['morno','morno'],['frio','frio'],['cross','cross_sell']].forEach(([id,k])=>{const n=pd[k]||0;E('p_'+id).textContent=n?('⚠ '+n+' precisa'+(n>1?'m':'')+' de ação'):'✓ todos em dia';E('p_'+id).style.color=n?'':'#2e8b57';});{const ne=c.quente_escalados||0;if(ne){E('p_quente').textContent='⏰ +'+ne+' sem resposta · '+E('p_quente').textContent;E('p_quente').style.color='';}}
     E('upd').textContent='Ao vivo · '+esc((r.quando||'').replace('T',' ').slice(0,16))+' · funil: '+(x.funil||0);
     E('stat').innerHTML='<b>'+(x.total||0)+'</b> conversas na inbox · <b>'+(c.pendente||0)+'</b> aguardando classificação (enchem +'+(x.classificadas_no_ciclo||0)+'/ciclo) · fonte: '+esc(x.fonte||'inbox');
     const en=x.entrada||{},og=en.origem||{};
@@ -226,7 +227,7 @@ function item(key,l){
   const TTL={cli:'cliente = já comprou (histórico de compra)',lead:'lead no CE = tem cadastro, nunca comprou','':'novo = sem cadastro no Clinic Expert'};
   const dias=(l.dias!=null)?(' · última conversa há '+(l.dias<1?'menos de 1 dia':Math.floor(l.dias)+' dia'+(Math.floor(l.dias)>1?'s':''))):'';
   const st=l.em_dia?'<div class="stl ok">✓ '+esc(l.status_ok||'Em dia')+'</div>':(l.pendencia?'<div class="stl bad">⚠ '+esc(l.pendencia)+'</div>':'');
-  return '<button class=litem onclick="openLead(\''+key+'\',\''+esc(l.conv)+'\')"><div><div class=nm>'+(esc(l.nome)||'(sem nome)')+'</div><div class=mt>'+esc(l.telefone||'')+esc(dias)+'</div><span class="idt '+idc+'" title="'+TTL[idc]+'">'+idl+'</span>'+(l.alerta?' <span class=badge-al title="marcado como feito há mais de 24h sem próximo passo no CRM">⚠ marcado sem ação</span>':'')+st+'</div><span class=go>›</span></button>';
+  return '<button class=litem onclick="openLead(\''+key+'\',\''+esc(l.conv)+'\')"><div><div class=nm>'+(esc(l.nome)||'(sem nome)')+'</div><div class=mt>'+esc(l.telefone||'')+esc(dias)+'</div><span class="idt '+idc+'" title="'+TTL[idc]+'">'+idl+'</span>'+(l.temperatura?' <span class=idt>'+esc((LABEL[l.temperatura]||l.temperatura))+'</span>':'')+(l.espera_min!=null&&l.pendencia==='Lead esperando resposta'?' <span class=badge-al'+(l.escalado?'':' style="opacity:.75"')+'>⏰ esperando há '+(l.espera_min<60?l.espera_min+' min':Math.floor(l.espera_min/60)+' h')+' (horário comercial)</span>':'')+(l.alerta?' <span class=badge-al title="marcado como feito há mais de 24h sem próximo passo no CRM">⚠ marcado sem ação</span>':'')+st+'</div><span class=go>›</span></button>';
 }
 function openGroup(key,refresh){
   VIEW={g:key};

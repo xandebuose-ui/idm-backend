@@ -916,9 +916,31 @@ def _fonte_de_leads():
     aplicar_gate = (modo != "dedicado")
     return convs, aplicar_gate
 
-TERM_CRITERIO = "v2"     # 30/10: criterio de temperatura v2 aprovado pelo Xandao (mudar a versao reclassifica todos)
+TERM_CRITERIO = "v3"     # 01/12: v3 = primeiro contato nunca e frio + nao_lead (mudar a versao reclassifica todos)
 TERM_DIAS_QUENTE = int(os.environ.get("TERM_DIAS_QUENTE", "3"))
 TERM_DIAS_MORNO = int(os.environ.get("TERM_DIAS_MORNO", "10"))
+TERM_SLA_RESP_MIN = int(os.environ.get("TERM_SLA_RESP_MIN", "15"))   # 01/12: lead sem resposta ha 15 min uteis tambem aparece em Quente
+
+def _min_uteis_desde(iso):
+    """Minutos em horario comercial (seg-sab, 9h-19h SP, mesma regra do SLA do Diario) entre iso e agora."""
+    try:
+        d = dt.datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=dt.timezone.utc)
+        ini = d.astimezone(dt.timezone.utc).replace(tzinfo=None) - dt.timedelta(hours=3)
+        fim = dt.datetime.utcnow() - dt.timedelta(hours=3)
+        tot = 0.0
+        dia = ini.date()
+        while dia <= fim.date():
+            if dia.weekday() < 6:
+                a = max(ini, dt.datetime.combine(dia, dt.time(9, 0)))
+                b = min(fim, dt.datetime.combine(dia, dt.time(19, 0)))
+                if b > a:
+                    tot += (b - a).total_seconds() / 60.0
+            dia += dt.timedelta(days=1)
+        return int(tot)
+    except Exception:
+        return None
 _FICHAS_T = {"t": 0.0, "d": {}}
 
 def _fichas_termometro(ttl=300):
@@ -935,6 +957,7 @@ def _fichas_termometro(ttl=300):
                 out[d.id] = {"tipo": x.get("tipo_contato"), "interno": x.get("interno"), "esperando": x.get("esperando"),
                              "ultima_msg_de": x.get("ultima_msg_de"), "ultima_msg_em": x.get("ultima_msg_em"),
                              "primeira_chegada": x.get("primeira_chegada"),
+                             "msgs_equipe": x.get("msgs_equipe_humanas"),
                              "dono": ((x.get("crm") or {}).get("vendedor") or (x.get("conduta") or {}).get("atendente"))}
             for d in db.collection("escuta_tipo_manual").stream():      # 30/10: botao "Nao e lead" vence a IA
                 m = d.to_dict() or {}
@@ -977,8 +1000,9 @@ def _rodar_termometro(motivo="poll"):
             print("[termometro] universo do cruzamento ainda nao pronto; pulando", flush=True)
             return {"ok": True, "skip": "universo nao pronto"}
         orc = int(os.environ.get("TERM_BATCH", "20"))
-        baldes = {"quente": [], "morno": [], "frio": [], "cross_sell": [],
+        baldes = {"responder_agora": [], "quente": [], "morno": [], "frio": [], "cross_sell": [],
                   "operacional": [], "revisar": [], "pendente": [], "agendado": []}
+        escalados = []
         fichas = _fichas_termometro()
         fora = {}
         atencao = []
@@ -1011,14 +1035,20 @@ def _rodar_termometro(motivo="poll"):
             elif feitas < orc:
                 cls = _jarbas.classifica_lead(cid, _TEMP_MODEL, ident)
                 feitas += 1; _t.sleep(0.4)
-                if cls.get("temperatura") in ("quente", "morno", "frio", "cross_sell", "operacional"):
+                if cls.get("temperatura") in ("quente", "morno", "frio", "cross_sell", "operacional", "nao_lead"):
                     _TERM_CACHE[cid] = (chave, cls)
             elif cache:
                 cls = cache[1]
             else:
                 cls = {"temperatura": "pendente", "motivo": "aguardando classificacao"}
             t = cls.get("temperatura")
-            if t not in baldes or t == "pendente":
+            if t == "nao_lead":
+                if ident == "cliente":
+                    t = "operacional"
+                else:   # 01/12: fornecedor/vaga/teste/spam lido pela IA sai do funil
+                    fora["nao_lead_ia"] = fora.get("nao_lead_ia", 0) + 1
+                    continue
+            if t not in baldes or t == "pendente" or t == "responder_agora":
                 t = "revisar" if t != "pendente" else "pendente"
             # ---- 30/10 regras novas (gestor) ----
             # (a) abrir o lead no painel NAO muda mais a temperatura (o override do drawer foi aposentado)
@@ -1040,6 +1070,9 @@ def _rodar_termometro(motivo="poll"):
                     t = "frio"
                 elif dias > TERM_DIAS_QUENTE and t == "quente":
                     t = "morno"
+            # 01/12 regra deterministica: primeiro contato (equipe ainda nao escreveu) nunca e frio
+            if ident != "cliente" and t == "frio" and not (fx.get("msgs_equipe") or 0) and (dias is None or dias <= TERM_DIAS_MORNO):
+                t = "morno"
             # (d) proximo passo no CRM (tarefa com data ou agendamento futuro)
             pp = {}
             try:
@@ -1110,12 +1143,23 @@ def _rodar_termometro(motivo="poll"):
             if _prob:
                 atencao.append({"conv": cid, "nome": nome, "telefone": fone_raw, "grupo": t, "problema": _prob,
                                 "dono": fx.get("dono") or "sem dono"})
-            baldes[t].append({"conv": cid, "nome": nome, "telefone": fone_raw, "lt": lt, "dias": dias,
+            _card = {"conv": cid, "nome": nome, "telefone": fone_raw, "lt": lt, "dias": dias,
                               "identidade": ident, "motivo": cls.get("motivo", ""),
                               "alerta": alerta, "vazamento": vazamento,
                               "em_dia": bool(em_dia), "pendencia": "" if em_dia else pend,
                               "status_ok": ok_txt if em_dia else "",
-                              "pp": {k: pp.get(k) for k in ("tipo", "quando", "etapa", "atualizar_etapa", "servico")} if pp else {}})
+                              "pp": {k: pp.get(k) for k in ("tipo", "quando", "etapa", "atualizar_etapa", "servico")} if pp else {}}
+            # 01/12: lead esperando resposta nossa vai para "Responder agora" (topo), com a temperatura como rotulo;
+            # se ficar 15 min uteis sem resposta, aparece TAMBEM em Quente (escalado), sem contar como quente.
+            if esperando and ident != "cliente" and t in ("quente", "morno", "frio"):
+                _card["temperatura"] = t
+                _esp = _min_uteis_desde(lt)
+                _card["espera_min"] = _esp
+                baldes["responder_agora"].append(_card)
+                if _esp is not None and _esp >= TERM_SLA_RESP_MIN:
+                    escalados.append(dict(_card, escalado=True))
+            else:
+                baldes[t].append(_card)
         import datetime as _dtm
         _hoje = _sp_now().date().isoformat()
         _sem = (_sp_now().date() - _dtm.timedelta(days=7)).isoformat()
@@ -1147,13 +1191,17 @@ def _rodar_termometro(motivo="poll"):
             print("[fila] atencao:", repr(_efl)[:100], flush=True)
         contagem = {k: len(v) for k, v in baldes.items()}
         pendentes = {k: sum(1 for x in v if not x.get("em_dia")) for k, v in baldes.items()}
-        funil = contagem["quente"] + contagem["morno"] + contagem["frio"] + contagem["cross_sell"]
+        # escalados entram na LISTA de Quente (no topo) mas nao na contagem de quentes
+        escalados.sort(key=lambda x: -(x.get("espera_min") or 0))
+        baldes["quente"] = escalados + baldes["quente"]
+        contagem["quente_escalados"] = len(escalados)
+        funil = contagem["responder_agora"] + contagem["quente"] + contagem["morno"] + contagem["frio"] + contagem["cross_sell"]
         res = {"gerado_em": _sp_now().isoformat(timespec="seconds"), "total": len(universo),
                "classificadas_no_ciclo": feitas, "em_cache": len(_TERM_CACHE),
                "fonte": "cruzamento", "gate": True,
                "funil": funil, "contagem": contagem, "entrada": entrada,
-               "vazamento_total": sum(1 for _b in ("quente", "morno", "frio", "cross_sell")
-                                      for _l in baldes[_b] if _l.get("vazamento")),
+               "vazamento_total": sum(1 for _b in ("responder_agora", "quente", "morno", "frio", "cross_sell")
+                                      for _l in baldes[_b] if _l.get("vazamento") and not _l.get("escalado")),
                "alertas": alertas, "pendentes": pendentes, "fora_do_termometro": fora, "atencao": atencao,
                "cracha": {k: __import__("firebase_writer").token_info().get(k) for k in ("expira_em_horas", "vencido", "nivel")},
                "fonte_lista": getattr(_cruz, "_FONTE_ULTIMA", None),

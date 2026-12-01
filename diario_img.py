@@ -249,8 +249,10 @@ def render(dados, dia_iso, gerado_txt=""):
         h = 230
         card(y, h)
         d.text((PAD + 30, y + 24), "Termômetro agora", font=_font("b", 27), fill=FG)
-        tw = (W - 2 * PAD - 60 - 3 * 12) // 4
         tiles = [("Quentes", "quente", BAD, "bad"), ("Mornos", "morno", MID, "mid"), ("Frios", "frio", BLUE, "blue"), ("Agendados", "agendado", OK, "ok")]
+        if "responder_agora" in c:      # 01/12: coluna Responder agora
+            tiles = [("Responder", "responder_agora", BAD, "bad")] + tiles
+        tw = (W - 2 * PAD - 60 - (len(tiles) - 1) * 12) // len(tiles)
         for i, (lab, k, cor, soft) in enumerate(tiles):
             x = PAD + 30 + i * (tw + 12)
             d.rounded_rectangle([x, y + 76, x + tw, y + 206], radius=18, fill=SOFT[soft])

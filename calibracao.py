@@ -35,7 +35,7 @@ COLL_SUG = os.environ.get("CALIB_COLL_SUG", "jarbas_sugestoes")
 COLL_CONV = "calib_conv"          # {cid}: ultima sugestao e ultima lt processada
 COLL_EST = "calib_estado"         # contador_{dia}
 CEREBRO_VERSAO = os.environ.get("JARBAS_CEREBRO_VERSAO", "v1")
-BALDES = ("quente", "morno", "frio", "cross_sell")
+BALDES = ("responder_agora", "quente", "morno", "frio", "cross_sell")   # 01/12: + responder_agora
 VENDEDORAS = ("julia", "isadora")
 NOME_V = {"julia": "Julia", "isadora": "Isadora"}
 
@@ -258,10 +258,14 @@ def ciclo_auto():
         usadas = _contador(dia)
         db = _db()
         cand = []
+        _vistos = set()
         for b in BALDES:
             for it in res.get(b) or []:
-                if it.get("pendencia") != "Lead esperando resposta":
+                if it.get("pendencia") != "Lead esperando resposta" or it.get("escalado"):
                     continue
+                if str(it.get("conv")) in _vistos:
+                    continue
+                _vistos.add(str(it.get("conv")))
                 lt = _parse(it.get("lt"))
                 if not lt:
                     continue
@@ -286,7 +290,7 @@ def ciclo_auto():
                 ce = _CTX_CE(it.get("telefone"), it.get("nome")) if (_CTX_CE and it.get("telefone")) else {}
             except Exception:
                 ce = {}
-            r = _jb.analisar(cid, {"nome": it.get("nome"), "temperatura": b, "origem": it.get("identidade"),
+            r = _jb.analisar(cid, {"nome": it.get("nome"), "temperatura": it.get("temperatura") or b, "origem": it.get("identidade"),
                                    "identidade": it.get("identidade"), "ce": ce, "telefone": it.get("telefone"),
                                    "_origem": "auto"})
             db.collection(COLL_CONV).document(cid).set({"auto_lt": it.get("lt"), "auto_em": _iso(),

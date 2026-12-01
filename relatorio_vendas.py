@@ -145,8 +145,12 @@ def _carregar():
         crm_nome[(o.get("uuid") or d.id) + "|seller"] = SELLERS.get(str(r.get("seller_id") or ""), o.get("vendedor"))
     term = db.collection(os.environ.get("TERM_COLL", "escuta_termometro")).document("atual").get().to_dict() or {}
     temp = {}
-    for b in ("quente", "agendado", "morno", "frio", "cross_sell"):
+    for b in ("quente", "agendado", "morno", "frio", "cross_sell", "responder_agora"):
         for it in term.get(b) or []:
+            if it.get("escalado"):
+                continue
+            if b == "responder_agora":      # 01/12: guarda a temperatura real do lead, nao o nome da coluna
+                b = it.get("temperatura") or "morno"
             f = re.sub(r"\D", "", str(it.get("telefone") or ""))
             if f.startswith("55"):
                 f = f[2:]

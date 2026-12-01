@@ -262,7 +262,12 @@ _TEMP_SYS2 = (
     "(cirurgia feita ha poucos dias/semanas) querendo comecar logo, OU perguntou forma/condicao de pagamento DEPOIS de receber o valor.\n"
     "- morno: prospect com interesse real (perguntou valor, como funciona, tirou duvidas, mandou informacoes da cirurgia) mas SEM pedir "
     "horario nem aceitar a Avaliacao; ou cirurgia marcada com data distante.\n"
-    "- frio: prospect que so pegou informacao e parou de responder, disse 'vou ver/depois' e nao voltou, recusou, ou sem engajamento real.\n"
+    "- frio: prospect que ESFRIOU: recebeu resposta/retomada da clinica e parou de responder, disse 'vou ver/depois' e nao voltou, ou recusou.\n"
+    "  CRITERIO v3 (01/12/2026, aprovado pelo gestor): PRIMEIRO CONTATO NUNCA E FRIO. Se a pessoa acabou de chegar (pediu informacao, "
+    "mandou 1-2 mensagens) e a clinica ainda nao respondeu ou mal comecou a conversa, ela e no minimo MORNO. "
+    "Falta de resposta da CLINICA nunca conta contra a pessoa: so e frio quem parou de responder a clinica.\n"
+    "- nao_lead: a pessoa NAO e cliente nem prospect da clinica: fornecedor/empresa oferecendo produto ou servico, candidata a vaga de emprego, "
+    "teste interno do sistema, spam ou mensagem sem sentido.\n"
     "- cross_sell: a pessoa JA E CLIENTE e demonstra querer COMPRAR algo novo que ainda nao tem (servico/procedimento diferente do que ja faz).\n"
     "- operacional: a pessoa JA E CLIENTE tratando de LOGISTICA/administrativo do que ja tem (agendar/confirmar/remarcar sessao de pacote existente, duvida operacional). ISSO NAO E VENDA.\n"
     "Regras de decisao:\n"
@@ -271,7 +276,7 @@ _TEMP_SYS2 = (
     "- Dica 'cliente' + quer comprar coisa nova -> cross_sell.\n"
     "- Dica 'novo' ou 'lead' -> quente/morno/frio pela intencao.\n"
     "- Mesmo sem a dica, se a conversa e so logistica de paciente (confirmar horario de sessao) -> operacional; se e intencao de compra -> quente/morno/frio ou cross_sell.\n"
-    "Responda SOMENTE um JSON: {\"temperatura\":\"quente|morno|frio|cross_sell|operacional\",\"motivo\":\"frase curta\"}."
+    "Responda SOMENTE um JSON: {\"temperatura\":\"quente|morno|frio|cross_sell|operacional|nao_lead\",\"motivo\":\"frase curta\"}."
 )
 
 def classifica_lead(conv_id, modelo, identidade="novo"):
@@ -282,7 +287,7 @@ def classifica_lead(conv_id, modelo, identidade="novo"):
             "\n\nConversa (Cliente = a pessoa):\n" + "\n".join(linhas[-40:]))
     _schema_cl = {"type": "object", "properties": {
         "temperatura": {"type": "string",
-                        "enum": ["quente", "morno", "frio", "cross_sell", "operacional"]},
+                        "enum": ["quente", "morno", "frio", "cross_sell", "operacional", "nao_lead"]},
         "motivo": {"type": "string", "description": "frase curta, ate 14 palavras"}},
         "required": ["temperatura", "motivo"]}
     try:

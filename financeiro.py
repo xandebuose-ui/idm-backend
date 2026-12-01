@@ -583,6 +583,11 @@ def processar_pendentes(limite=15):
                     t["modelo"] = MODELO_DUVIDA
                 if not _triagem_ok(t):
                     raise RuntimeError("triagem incompleta: %s" % sorted(t.keys()))
+                if (t.get("categoria") == "conta_pagar" and not (t.get("valor_centavos") and t.get("vencimento"))
+                        and t.get("modelo") != MODELO_DUVIDA and any(x.get("b64") for x in doc.get("anexos") or [])):
+                    t2 = _triar(doc, MODELO_DUVIDA)     # boleto/NF com dado faltando: segunda leitura com o modelo forte
+                    if _triagem_ok(t2):
+                        t, t["modelo"] = t2, MODELO_DUVIDA
                 t = _enriquecer_credor(doc, t)
                 conf = None
                 if t.get("categoria") == "conta_pagar" and t.get("legitimidade") in ("real", "duvidoso"):

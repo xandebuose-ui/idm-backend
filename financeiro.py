@@ -336,7 +336,9 @@ def aplicar_sugestao(sug_id):
             feito = "%s lançado no CE: %s, vence %s" % (c.get("fornecedor_ce") or t.get("fornecedor"), _brl(t["valor_centavos"]),
                                                      dt.date.fromisoformat(t["vencimento"][:10]).strftime("%d/%m"))
         elif r == "fornecedor_novo":
-            return "%s não tem cadastro no CE e a API não cria fornecedor. Faço pelo navegador: me peça aqui no chat" % t.get("fornecedor")
+            ref.update({"status": "autorizada_cadastro", "autorizada_em": dt.datetime.utcnow().isoformat() + "Z"})
+            return ("✅ autorizado. %s não tem cadastro no CE e a API não cria fornecedor: eu cadastro e lanço pelo "
+                    "navegador na próxima vez que estiver trabalhando com você, e confirmo aqui" % t.get("fornecedor"))
         else:
             return "não sei aplicar esse caso automaticamente (%s). Vejo com você no chat" % r
     except Exception as e:
@@ -659,6 +661,11 @@ def _status_ce(t, conf):
         return "📑 sem boleto no e-mail e nada em aberto desse fornecedor no CE"
     return "❔ não conferido"
 
+def _o_que_ok_faz(conf):
+    r = (conf or {}).get("resultado")
+    return {"vencimento_divergente": "corrige o vencimento no CE", "valor_divergente": "corrige o valor no CE",
+            "nao_lancado": "lança no CE", "fornecedor_novo": "autoriza cadastrar o fornecedor e lançar"}.get(r, "grava no CE")
+
 def _linha_doc(e, t):
     conta = _CONTA_CURTA.get((e.get("conta") or "").split("@")[0], e.get("conta") or "")
     partes = [t.get("fornecedor") or (e.get("de") or "")[:40]]
@@ -680,7 +687,8 @@ def _insights(dados):
             "Voce e o braco direito financeiro do dono da DM Master Clinic (clinica em Barueri). Com os dados abaixo "
             "(contas do Clinic Expert e documentos/e-mails que chegaram), aponte de 1 a 5 pontos que um gestor e empresario "
             "precisa saber AGORA: dinheiro em risco, atraso com fornecedor, vencimento perto, reajuste, divergencia com o CE, "
-            "negativacao, algo fora do padrao. Cada ponto em 1 linha comecando com '• ', direto, com a acao sugerida. "
+            "negativacao, algo fora do padrao. Atencao: as aprovacoes OK/NAO servem so para gravar ou corrigir lancamentos no "
+            "Clinic Expert, nunca para pagar. Sempre cite fornecedor, valor e vencimento quando existirem. Cada ponto em 1 linha comecando com '• ', direto, com a acao sugerida. "
             "Use so os dados recebidos, nao invente. Nao use travessao. Se nao houver nada relevante, responda apenas: NADA"),
             messages=[{"role": "user", "content": json.dumps(dados, ensure_ascii=False, default=str)[:15000]}])
         txt = "".join(getattr(b, "text", "") for b in msg.content).strip()
@@ -779,7 +787,7 @@ def montar_relatorio(completo=True, desde=None):
                 s += "\n📎 " + link
             if sug:
                 tem_ok = True
-                s += "\n👉 *OK %d* grava no CE · *NÃO %d* descarta" % (n, n)
+                s += "\n👉 *OK %d* %s · *NÃO %d* descarta" % (n, _o_que_ok_faz(conf), n)
             dados_ia["documentos"].append({"linha": _linha_doc(e, t), "ce": st_ce, "resumo": t.get("resumo")})
         m1.append(s)
     velhas = [(k, g) for k, g in sugs.items() if k not in {v.get("sug") for v in mapa.values()}]
@@ -787,10 +795,18 @@ def montar_relatorio(completo=True, desde=None):
         s = "⏳ *Aprovações pendentes (%d):*" % len(velhas)
         for k, g in velhas[:10]:
             t, conf = g.get("triagem") or {}, g.get("conferencia") or {}
+            e = (db.collection(COLL).document(g.get("email") or k).get().to_dict() or {})
             n += 1
             tem_ok = True
-            mapa[str(n)] = {"tipo": "doc", "sug": k, "de": "", "assunto": "", "categoria": "conta_pagar", "conta": ""}
-            s += "\n*%d.* %s · %s\n👉 *OK %d* · *NÃO %d*" % (n, t.get("fornecedor") or "?", _status_ce(t, conf), n, n)
+            mapa[str(n)] = {"tipo": "doc", "sug": k, "de": e.get("de") or "", "assunto": e.get("assunto") or "",
+                            "categoria": "conta_pagar", "conta": e.get("conta")}
+            s += "\n\n*%d.* %s\n%s\n_%s_\nVeio de: %s (%s, %s)" % (
+                n, _linha_doc(e or {"conta": ""}, t), _status_ce(t, conf), (t.get("resumo") or "")[:160],
+                (e.get("de") or "?")[:50], (e.get("assunto") or "")[:50], _dm(e.get("data")))
+            link = next(iter(g.get("drive") or []), None)
+            if link:
+                s += "\n📎 " + link
+            s += "\n👉 *OK %d* %s · *NÃO %d* descarta" % (n, _o_que_ok_faz(conf), n)
             dados_ia["aprovacoes"].append({"fornecedor": t.get("fornecedor"), "ce": _status_ce(t, conf)})
         m1.append(s)
     if falhas:

@@ -290,6 +290,8 @@ _TEMP_SYS2 = (
     "- adiou: a pessoa disse que vai deixar para depois com um momento definido ou aproximado (ano que vem, depois das ferias, "
     "quando receber, depois da cirurgia em tal mes).\n"
     "- nenhum: qualquer outro caso (inclusive 'vou ver' sem prazo e conversa ainda em andamento).\n"
+    "  IMPORTANTE: cirurgia MARCADA para data futura (ex.: opera em janeiro e quer o pos-op depois) NAO e adiou: e lead de pos-op "
+    "aguardando a cirurgia -> desfecho nenhum.\n"
     "Responda SOMENTE um JSON: {\"temperatura\":\"quente|morno|frio|cross_sell|operacional|nao_lead\",\"desfecho\":\"nenhum|recusou|adiou\",\"motivo\":\"frase curta\"}."
 )
 

@@ -916,7 +916,7 @@ def _fonte_de_leads():
     aplicar_gate = (modo != "dedicado")
     return convs, aplicar_gate
 
-TERM_CRITERIO = "v4"     # 01/12: v4 = v3 + desfecho (recusou/adiou -> Encerrar) (mudar a versao reclassifica todos)
+TERM_CRITERIO = "v4b"     # 01/12: v4 = v3 + desfecho (recusou/adiou -> Encerrar) (mudar a versao reclassifica todos)
 TERM_DIAS_QUENTE = int(os.environ.get("TERM_DIAS_QUENTE", "3"))
 TERM_DIAS_MORNO = int(os.environ.get("TERM_DIAS_MORNO", "10"))
 TERM_SLA_RESP_MIN = int(os.environ.get("TERM_SLA_RESP_MIN", "15"))   # 01/12: lead sem resposta ha 15 min uteis tambem aparece em Quente

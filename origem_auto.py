@@ -447,7 +447,7 @@ def _avisa(fila, agora, avisados, ult_env):
 def iniciar(sched):
     if sched is None or MODO == "0":
         return
-    sched.add_job(lambda: rodar("poll"), "interval", minutes=15, next_run_time=dt.datetime.now() + dt.timedelta(minutes=3))
+    sched.add_job(lambda: rodar("poll"), "interval", minutes=15, next_run_time=dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=3))
     try:
         import coletor as _col
         _col.registrar_extra("origem_auto", lambda: {k: ST.get(k) for k in ST})

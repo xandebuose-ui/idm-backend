@@ -163,9 +163,50 @@ def _parse(iso):
     except Exception:
         return None
 
+# 02/12 (Xandao): NAO LEAD COM OPORTUNIDADE. A abertura imediata continua como esta. Quando a analise (IA ou
+# botao "Nao e lead") mostra que o contato e fornecedor, parceiro, equipe, teste ou spam e ele tem oportunidade
+# viva em LEADS/REATIVACAO (aberta pelo IDM, pela equipe ou pelo gatilho do CE, ex.: link da Bio), o IDM AVISA
+# para dar Desqualificado com o motivo. Nao mexe na oportunidade sozinho.
+NAO_LEAD = {"fornecedor_parceiro": "Fornecedor / parceiro", "equipe_interna": "Equipe", "teste_interno": "Teste", "spam": "Spam"}
+
+def _etapa(o):
+    return (o.get("stage") or {}).get("name") if isinstance(o.get("stage"), dict) else (o.get("stage") or "")
+
+def _nao_leads(db, f10s):
+    """{f10: motivo} so para quem a analise diz que NAO e lead. Botao manual vence a IA (manual 'lead' = e lead)."""
+    f10s = sorted(set(f for f in f10s if f))
+    if not f10s:
+        return {}
+    man, fichas = {}, {}
+    for i in range(0, len(f10s), 100):
+        lote = f10s[i:i + 100]
+        for s in db.get_all([db.collection("escuta_tipo_manual").document(f) for f in lote]):
+            if s.exists:
+                man[s.id] = (s.to_dict() or {}).get("tipo")
+        for s in db.get_all([db.collection("escuta_leads").document(f) for f in lote]):
+            if s.exists:
+                fichas[s.id] = s.to_dict() or {}
+    out = {}
+    for f in f10s:
+        ficha = fichas.get(f) or {}
+        ia = ficha.get("ia") or {}
+        m = man.get(f)
+        if m == "lead":
+            continue
+        tipo = m or ficha.get("tipo_contato") or ia.get("tipo_contato")
+        if tipo in NAO_LEAD:
+            rotulo = NAO_LEAD[tipo] + (" (marcado pela equipe)" if m else " (análise da IA)")
+        elif ficha.get("interno") and not m:
+            rotulo = "Contato interno"
+        else:
+            continue
+        resumo = re.split(r"(?<=[.!?])\s", str(ia.get("resumo") or "").strip())[0][:180]
+        out[f] = "Não é lead: %s.%s" % (rotulo, (" " + resumo) if resumo else "")
+    return out
+
 def rodar(motivo="poll"):
     agora = _sp_now()
-    ST.update({"ultima": agora.isoformat(timespec="seconds"), "erro": None})
+    ST.update({"ultima": agora.isoformat(timespec="seconds"), "erro": None, "desqualificar": []})
     try:
         db = _fw._get_db()
         opps, err = _cruz._api_interna_all("api/crm/opportunity?per_page=100&search%5Bstatus%5D=active")
@@ -176,7 +217,19 @@ def rodar(motivo="poll"):
             s = o.get("seller") or {}
             if isinstance(s, dict) and s.get("name") and o.get("seller_id") and o.get("seller_id") != FILA_ID:
                 mapa[s["name"].strip().lower()] = o["seller_id"]
-        log, fila, trocas, nomes, ganho_pend = [], [], 0, 0, []
+        log, fila, trocas, nomes, ganho_pend, desq = [], [], 0, 0, [], []
+        def _f10(o):
+            c = o.get("customer") or {}
+            return _cruz._fone((c.get("phone") or {}).get("number") if isinstance(c.get("phone"), dict) else c.get("phone"))
+        ST["erro_nao_lead"] = None
+        try:
+            nao_lead = _nao_leads(db, [_f10(o) for o in opps or []
+                                       if (o.get("pipeline_name") or (o.get("pipeline") or {}).get("name") or "").upper().startswith(PIPES)
+                                       and not o.get("is_discarded")
+                                       and not str(_etapa(o)).lower().startswith(("perdido", "desqualific", "ganho"))])
+        except Exception as e:
+            nao_lead = {}
+            ST["erro_nao_lead"] = repr(e)[:150]
         for o in opps or []:
             pipe = (o.get("pipeline_name") or (o.get("pipeline") or {}).get("name") or "").upper()
             if not pipe.startswith(PIPES) or o.get("is_discarded"):
@@ -184,6 +237,12 @@ def rodar(motivo="poll"):
             cust = o.get("customer") or {}
             ph = (cust.get("phone") or {}).get("number") if isinstance(cust.get("phone"), dict) else cust.get("phone")
             f10 = _cruz._fone(ph)
+            eh_nao_lead = bool(f10 and f10 in nao_lead and not str(_etapa(o)).lower().startswith(("perdido", "desqualific", "ganho")))
+            if eh_nao_lead:
+                s_ = o.get("seller") or {}
+                desq.append({"opp": o["uuid"], "nome": cust.get("name"), "fone": f10, "telefone": ph, "pipeline": pipe,
+                             "etapa": _etapa(o), "dona": (s_.get("name") if isinstance(s_, dict) else None) if o.get("seller_id") != FILA_ID else "Sem dona (fila)",
+                             "motivo": nao_lead[f10], "criada": str(o.get("created_at"))})
             # nome padrao
             if cust.get("entity_type") == "lead" and o.get("customer_id"):
                 novo = _nome_padrao(cust.get("name"), ph)
@@ -228,20 +287,27 @@ def rodar(motivo="poll"):
                         continue
                 except Exception as e:
                     log.append({"tipo": "dono_erro", "opp": o["uuid"], "erro": repr(e)[:120]})
+            if eh_nao_lead:
+                continue   # nao lead nao e "lead sem resposta": vai so para a lista de desqualificar
             cri = _parse(o.get("created_at"))
             mins = int((agora - cri).total_seconds() / 60) if cri else None
             fila.append({"opp": o["uuid"], "nome": cust.get("name"), "fone": f10, "telefone": ph, "pipeline": pipe,
                          "etapa": (o.get("stage") or {}).get("name"), "min_na_fila": mins,
                          "criada": str(o.get("created_at"))})
         db.collection("escuta_fila").document("atual").set({"itens": fila, "gerado_em": agora.isoformat(timespec="seconds"),
-                                                            "ganho_sem_vendedora": ganho_pend})
+                                                            "ganho_sem_vendedora": ganho_pend, "desqualificar": desq})
         if log:
             ref = db.collection("escuta_donos").document(agora.date().isoformat())
             s = ref.get()
             ant = (s.to_dict() or {}).get("itens", []) if s.exists else []
             ref.set({"itens": (ant + [dict(x, em=agora.isoformat(timespec="seconds")) for x in log])[-800:]})
         avisos = _avisos(db, fila, agora)
-        ST.update({"ok": True, "trocas": trocas, "nomes": nomes, "fila": len(fila), "avisos": avisos})
+        try:
+            avisos += _avisos_desq(db, desq, agora)
+        except Exception as e:
+            ST["erro_nao_lead"] = "aviso: " + repr(e)[:150]
+        ST.update({"ok": True, "trocas": trocas, "nomes": nomes, "fila": len(fila), "avisos": avisos,
+                   "desqualificar": [{k: x.get(k) for k in ("nome", "telefone", "pipeline", "dona", "motivo")} for x in desq]})
         if trocas or nomes:
             print("[donos] trocas=%d nomes=%d fila=%d" % (trocas, nomes, len(fila)), flush=True)
         return dict(ST)
@@ -290,8 +356,46 @@ def _avisos(db, fila, agora):
     ref.set({"opps": sorted(feitos)[-2000:], "resumo_dia": hoje if resumo_feito else (s.to_dict() or {}).get("resumo_dia") if s.exists else None})
     return enviados
 
+def _avisos_desq(db, desq, agora):
+    """WhatsApp da Julia e da Isadora, 1x por oportunidade, so no horario comercial (fora dele espera)."""
+    if os.environ.get("DESQ_AVISOS", "1") != "1" or not desq or not (9 <= agora.hour < 20):
+        return 0
+    import diario as _d
+    import cadencia as _cad
+    fones = [v for k, v in _cad.FONES.items() if k in ("julia", "isadora")]
+    if not fones:
+        return 0
+    ref = db.collection("escuta_fila").document("avisos_desq")
+    s = ref.get()
+    feitos = set((s.to_dict() or {}).get("opps", [])) if s.exists else set()
+    novos = [x for x in desq if x["opp"] not in feitos]
+    if not novos:
+        return 0
+    txt = ["🚫 Jarbas: oportunidade aberta para quem NÃO é lead. Coloque em *Desqualificado* no CE com o motivo abaixo:"]
+    lote = novos[:30]   # tudo numa mensagem so, para nao repetir aviso a cada 2 min no primeiro dia
+    for x in lote:
+        txt.append("• %s · %s · %s · dona: %s\n  Motivo: %s" % (x.get("nome") or "?", x.get("telefone") or "", x.get("pipeline"),
+                                                           x.get("dona") or "?", x.get("motivo")))
+    txt.append("Se for lead de verdade, NÃO desqualifique e avise o Xandão (a análise errou).")
+    res = []
+    for f in fones:   # cada envio no seu try: timeout num numero nao faz o outro receber de novo
+        try:
+            res.append(_d.enviar("\n".join(txt), f) or {})
+        except Exception as e:
+            res.append({"ok": False, "erro": repr(e)[:80]})
+    if not any(r.get("ok") for r in res):   # nada saiu: nao marca, tenta de novo no proximo ciclo
+        raise RuntimeError("aviso desq nao saiu: %s" % "; ".join(str(r.get("erro")) for r in res)[:150])
+    feitos.update(x["opp"] for x in lote)
+    ref.set({"opps": sorted(feitos)[-2000:]})
+    return 1
+
 def iniciar(sched):
     if sched is None or os.environ.get("DONOS_ON", "1") == "0":
         return
     sched.add_job(lambda: rodar("poll"), "interval", minutes=2)
+    try:   # 02/12: /saude mostra a lista de nao lead com oportunidade
+        import coletor as _col
+        _col.registrar_extra("donos", lambda: {k: ST.get(k) for k in ("ultima", "ok", "erro", "fila", "desqualificar", "erro_nao_lead")})
+    except Exception as e:
+        print("[donos] saude:", repr(e)[:100], flush=True)
     print("[donos] agendado a cada 2 min", flush=True)

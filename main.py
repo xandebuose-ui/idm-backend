@@ -1219,6 +1219,11 @@ def _rodar_termometro(motivo="poll"):
                     atencao.append({"conv": None, "nome": _x.get("nome"), "telefone": _x.get("telefone"), "grupo": "fila",
                                     "problema": "Na fila sem dona há %s (%s)" % (("%d min" % _m) if _m < 120 else ("%d h" % (_m // 60)) if _m < 2880 else ("%d dias" % (_m // 1440)), _x.get("pipeline")),
                                     "dono": "Sem dona (fila)"})
+            # 02/12 (Xandao): nao lead com oportunidade viva -> dar Desqualificado com o motivo
+            for _x in (_fdoc.get("desqualificar") or []) if _fidade <= 20 else []:
+                atencao.insert(0, {"conv": None, "nome": "🚫 " + str(_x.get("nome") or "?"), "telefone": _x.get("telefone"), "grupo": "fila",
+                                   "problema": "Oportunidade de quem não é lead (%s). Dar Desqualificado no CE. %s" % (_x.get("pipeline"), _x.get("motivo")),
+                                   "dono": _x.get("dona") or "Sem dona (fila)"})
         except Exception as _efl:
             print("[fila] atencao:", repr(_efl)[:100], flush=True)
         contagem = {k: len(v) for k, v in baldes.items()}

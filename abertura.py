@@ -359,6 +359,9 @@ def varredura():
                 rr = processar(f, "conciliacao", ad=(lead.get("ad") or None), telefone=("+" + re.sub(r"\D", "", str(lead.get("phone") or ""))) or None, nome=lead.get("name"))
                 if rr.get("opp"):
                     continue
+                # 02/12: quem a analise ja disse que nao e lead (fornecedor, spam, cliente da base) nao vira alerta
+                if str(rr.get("motivo") or "").startswith(("nao e lead", "ruido/fornecedor", "cliente da base")):
+                    continue
             if mins >= 15:
                 alertas.append({"fone": f, "nome": lead.get("name"), "min": int(mins),
                                 "campanha": (lead.get("ad") or {}).get("campaign_name")})

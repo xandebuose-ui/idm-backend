@@ -59,13 +59,13 @@ RX = [("Tráfego Pago", re.compile(r"\b(vi|vim pelo|do|pelo|no|num|esse|seu) (an
       ("Página Bio", re.compile(r"\b(link|pagina) da bio\b|\bvim da bio\b")),
       ("Google", re.compile(r"\b(no|pelo|pesquisei no|achei no|vi no) google\b")),
       ("Site", re.compile(r"\b(vim pelo|pelo seu|vi no seu|achei no seu|pelo) site\b")),
-      ("IA (ChatGPT)", re.compile(r"\bchat ?gpt\b|\bgemini\b|inteligencia artificial|\bbusca (pelo|no) chat\b|\bpesquis\w* no chat\b"
+      ("IA (ChatGPT)", re.compile(r"\bchar?t ?gpt\b|\bgemini\b|inteligencia artificial|\bbusca (pelo|no) chat\b|\bpesquis\w* no chat\b"
                                  r"|\bperguntei (pro|para o|ao|no) chat\b")),
       ("Instagram", re.compile(r"\b(no|pelo|vi no|te vi no|seu|do) (instagram|insta)\b|\bsigo (voces|vcs|a dayane|o instituto|a day)\b"))]
 PERG = re.compile(r"como (voce |vc )?(nos )?(conheceu|chegou|encontrou|ficou sabendo)|onde (nos )?(conheceu|encontrou|viu)|por onde (nos )?(conheceu|chegou)")
-ZANDU = re.compile(r"zandu|crm|clinicrm|lipari", re.I)
+ZANDU = re.compile(r"zandu|lipari", re.I)   # "CliniCRM" = cadastro feito pelo proprio CE: nao e sistema antigo
 FOLGA = dt.timedelta(days=3)     # o lead costuma escrever antes de a oportunidade ser aberta
-VERSAO = "2"
+VERSAO = "3"
 ST = {"ultima": None, "ok": None, "erro": None, "contatos": 0, "recalculados": 0, "por_origem": {}, "revisar": 0}
 
 def usar():
@@ -168,7 +168,8 @@ def decide(ficha, ms, ovr=None, cliente=None, tipo_manual=None, primeira=True):
             return _r("Tráfego Pago", "cliente que voltou pelo anúncio (TimTim %s)" % camp[:60], "forte", grupo="reativacao")
         return _r("Base de clientes", "já era cliente: %s" % cliente, "forte")
     # 5) indicacao dita na conversa (ganha do canal da 1a mensagem)
-    ind = next((t for t in lead if IND.search(_norm(t)) and not _INDNAO.search(_norm(t))), None)
+    _ia = dict(RX)["IA (ChatGPT)"]     # "o ChatGPT me indicou voces" = IA, nao indicacao
+    ind = next((t for t in lead if IND.search(_norm(t)) and not _INDNAO.search(_norm(t)) and not _ia.search(_norm(t))), None)
     if ind:
         return _r("Indicação", "disse na conversa: %s" % ind[:100], "forte")
     # 6) canal da 1a mensagem
@@ -186,7 +187,7 @@ def decide(ficha, ms, ovr=None, cliente=None, tipo_manual=None, primeira=True):
                 n2 = _norm(t2)
                 hit = ("Instagram" if "insta" in n2 else "Google" if "google" in n2 else "Site" if re.search(r"\bsite\b", n2)
                        else "Tráfego Pago" if re.search(r"anuncio|propaganda|facebook", n2)
-                       else "IA (ChatGPT)" if re.search(r"chat ?gpt|gemini|\bchat\b", n2)
+                       else "IA (ChatGPT)" if re.search(r"char?t ?gpt|gemini|\bchat\b", n2)
                        else "Indicação" if re.search(r"indic|\bamig[ao]s?\b|minha medica|meu medico|meu cirurgiao", n2) else None)
                 if hit:
                     return _r(hit, "respondeu como conheceu: %s" % t2[:100], "media")

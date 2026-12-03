@@ -96,6 +96,14 @@ ovr = {"bucket": "rel", "prova": "indicacao da cliente X", "em": "2026-07-01T10:
 r = R.avaliar(fi3, ms3, [opp("a", "2026-06-01T12:00:00Z"), opp("b", "2026-12-01T12:00:00Z")], ovr, None, "", [])
 ok(r["chegadas"][0]["forca"] == "gestao" and r["chegadas"][1]["forca"] != "gestao", "correcao da gestao so na chegada certa")
 
+# 12b) achados da conferencia no servidor (03/12)
+r = R.decide({}, [m("1", "lead", "Oi"), m("2", "lead", "foi pelo Chart GPT, pesquisei e ele me indicou voces")])
+ok(r["origem"] == "IA (ChatGPT)", "'o ChatGPT me indicou voces' (escrito Chart GPT) = IA, nao indicacao")
+r = R.avaliar({}, [m("2026-12-01T10:00:00", "lead", "Oi")], [opp("a", "2026-12-01T12:00:00Z")], None, None, "CliniCRM", [])
+ok(r["origem"] != "Base de clientes", "cadastro 'CliniCRM' (feito no proprio CE) nao e cliente antigo")
+r = R.avaliar({}, [m("2026-12-01T10:00:00", "lead", "Oi")], [opp("a", "2026-12-01T12:00:00Z")], None, None, "CRM + Zandu + Agendamento", [])
+ok(r["origem"] == "Base de clientes", "'CRM + Zandu + Agendamento' e cliente antigo")
+
 # 13) fora da conta
 r = R.decide({"tipo_contato": "fornecedor_parceiro"}, [m("1", "lead", "vi seu anuncio")])
 ok(r["grupo"] == "fora", "fornecedor fica fora")

@@ -273,6 +273,8 @@ def montar(de, ate, versao="gestao"):
             if not l.get("primeira_msg_lead") and quem != "equipe" and not legivel:
                 fora.append({"fone": fo, "nome": l.get("nome"), "motivo": "sem conteúdo legível (mensagem que o sistema não exibe)"}); continue
         rr = _rg.da_chegada(regra.get(fo), ch) if (regra and regra.get(fo) and not o_.get("bucket") and not o_.get("nao_lead")) else None   # correcao nova da gestao: caminho antigo
+        if rr and not rr.get("origem") and rr.get("grupo") != "fora":
+            rr = None     # regra sem prova: fica o caminho antigo (inclui a origem que a equipe pos no CE)
         if rr and rr.get("grupo") in ("fora", "base") and not o_.get("bucket"):
             fora.append({"fone": fo, "nome": l.get("nome"), "motivo": rr.get("fora") or ("cliente da base (%s)" % (rr.get("prova") or "")[:80])}); continue
         if rr:   # 03/12: regra unica de origem (origem_regra.py, ORIGEM_REGRA=1)

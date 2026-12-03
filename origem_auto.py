@@ -2,7 +2,7 @@
 """
 IDM - ORIGEM AUTOMATICA (03/12/2026, regra do Xandao): o Jarbas IDM poe a origem em TODAS as oportunidades;
 a equipe nao atribui origem.
-A cada 15 min (ORIGEM_MODO: "observar" = so calcula e mostra no /saude; "ativo" = grava e avisa; "0" = desligado):
+A cada 15 min (ORIGEM_MODO: "ativo" (padrao desde 03/12) = grava e avisa; "observar" = so calcula e mostra no /saude; "0" = desligado):
  1) Oportunidade SEM origem -> procura prova e grava so o campo origem (confere campo a campo depois).
     Prova, nesta ordem (as mesmas do REGISTRO-Origens-CE-2026-12-03 no vault):
       a) forte: campanha do TimTim ou 1a mensagem do lead (frase do anuncio, da Bio, do site, "me indicou");
@@ -21,7 +21,7 @@ import os, re, json, time, unicodedata, datetime as dt
 import firebase_writer as _fw
 import motor_cruzamento as _cruz
 
-MODO = os.environ.get("ORIGEM_MODO", "observar")          # observar | ativo | 0
+MODO = os.environ.get("ORIGEM_MODO", "ativo")          # observar | ativo | 0
 REVERTE = os.environ.get("ORIGEM_REVERTE", "1") == "1"
 INICIO_REGRA = os.environ.get("ORIGEM_INICIO", "2026-12-03T18:00:00")   # UTC: so pergunta para oportunidade criada depois
 MAX_GRAVA = int(os.environ.get("ORIGEM_MAX_GRAVA", "30"))

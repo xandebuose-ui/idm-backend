@@ -24,6 +24,7 @@ import motor_cruzamento as _cruz
 MODO = os.environ.get("ORIGEM_MODO", "ativo")          # observar | ativo | 0
 REVERTE = os.environ.get("ORIGEM_REVERTE", "1") == "1"
 INICIO_REGRA = os.environ.get("ORIGEM_INICIO", "2026-12-03T18:00:00")   # UTC: so pergunta para oportunidade criada depois
+ALINHAR = os.environ.get("ORIGEM_ALINHAR", "0") == "1"     # corrige oportunidade de lead que diverge da regra unica
 MAX_GRAVA = int(os.environ.get("ORIGEM_MAX_GRAVA", "30"))
 JARBAS_PROF = 114902
 FILA_ID = int(os.environ.get("FILA_SELLER_ID", "96191"))
@@ -256,6 +257,20 @@ def rodar(motivo="poll"):
         travadas = dict(est.get("travadas") or {})          # PUT deu diferenca na conferencia: nao mexe mais, so revisar
         ult_env = dict(est.get("ult_envio") or {})          # nome -> ultimo envio (perguntas no maximo 1x por hora)
         primeira = not base
+        regra = {}
+        try:   # 03/12: regra unica de origem (origem_regra.py) calcula e guarda para todos os contatos
+            import origem_regra as _rg
+            regra = _rg.atualizar(db, opps)
+        except Exception as _erg:
+            print("[origem] regra unica:", repr(_erg)[:150], flush=True)
+        usar_regra = bool(regra) and _rg.usar()
+        def _prova(o):
+            """Origem da oportunidade: regra unica (ORIGEM_REGRA=1) ou a prova antiga deste modulo."""
+            if usar_regra:
+                r = _rg.da_oportunidade(regra.get(_fone(o) or ""), o.get("uuid"))
+                return (r.get("origem") if r.get("grupo") != "fora" else None), r.get("prova") or "", bool(r.get("revisar"))
+            return prova(db, o, _ficha(o))
+        diverg = []
         _fc = {}
         def _ficha(o):
             f = _fone(o)
@@ -285,7 +300,7 @@ def rodar(motivo="poll"):
                         base[u] = oid
                         continue
                     if base[u] is None:   # estava vazia e alguem pos: se a conversa prova a mesma origem, aceita
-                        pv, _, _ = prova(db, o, _ficha(o))
+                        pv, _, _ = _prova(o)
                         if pv and ORIG.get(pv) == oid:
                             base[u] = oid
                             continue
@@ -302,7 +317,7 @@ def rodar(motivo="poll"):
                     if cri in (JARBAS_PROF, FILA_ID, None):
                         base[u] = oid
                         continue
-                    pv, txt, rev = prova(db, o, _ficha(o))
+                    pv, txt, rev = _prova(o)
                     para = ORIG.get(pv) if pv else None
                     if para == oid:
                         base[u] = oid
@@ -312,13 +327,25 @@ def rodar(motivo="poll"):
                     continue
                 if u not in base:
                     base[u] = oid
+                # 5) regra unica x CE: divergencia em oportunidade de lead (sempre lista; corrige so com ORIGEM_ALINHAR=1)
+                rr = _rg.da_oportunidade(regra.get(_fone(o) or ""), u) if regra else {}
+                pipe = str(o.get("pipeline_name") or "").upper()
+                if oid and rr.get("origem") and rr.get("grupo") != "fora" and ORIG.get(rr["origem"]) != oid and NOME_ID.get(oid) not in ("Relacionamento Dayane", "Outro") and pipe.startswith(("LEADS", "REATIV")):
+                    diverg.append({"nome": nome, "ce": NOME_ID.get(oid, oid), "regra": rr["origem"],
+                                   "prova": str(rr.get("prova") or "")[:90], "forca": rr.get("forca"), "aberta": ab})
+                    if usar_regra and ALINHAR and ab and rr.get("forca") in ("forte", "gestao"):
+                        acoes.append({"tipo": "corrigir", "uuid": u, "nome": nome, "de": NOME_ID.get(oid, oid), "para": rr["origem"],
+                                      "prova": rr.get("prova"), "o": o, "id": ORIG[rr["origem"]]})
+                        continue
                 # 1) sem origem
                 if not oid:
                     sem += 1
                     _fi = _ficha(o) or {}
                     carimbo = "%s|%s|%s" % (o.get("last_whatsapp_incoming_at") or "-", _fi.get("ia_em") or "-", _fi.get("origem_codigo") or "-")
+                    if usar_regra:
+                        carimbo = "regra|" + str((regra.get(_fone(o) or "") or {}).get("carimbo") or "-")
                     if aval.get(u) != carimbo:
-                        pv, txt, rev = prova(db, o, _ficha(o))
+                        pv, txt, rev = _prova(o)
                         if pv:
                             acoes.append({"tipo": "gravar", "uuid": u, "nome": nome,
                                           "de": "sem origem", "para": pv, "prova": txt, "o": o, "id": ORIG[pv]})
@@ -386,7 +413,9 @@ def rodar(motivo="poll"):
         ST.update({"ok": True, "sem_origem": sem, "gravadas": conta("gravar") + conta("corrigir"), "revertidas": conta("reverter"),
                    "limpas": conta("limpar"), "perguntas": len(perg), "avisos": n_av, "revisar": revisar[:20],
                    "travadas": list(travadas.values())[:20], "faria": [] if ativo else feitas[:40],
-                   "faria_total": 0 if ativo else len(feitas), "ultimas": (feitas if ativo else [])[:20], "primeira_foto": primeira})
+                   "faria_total": 0 if ativo else len(feitas),
+                   "regra_unica": {"usar": usar_regra, "alinhar": ALINHAR, "divergencias": len(diverg), "lista": diverg[:40],
+                                   "contatos": len(regra), "calculo": dict(_rg.ST) if regra else None}, "ultimas": (feitas if ativo else [])[:20], "primeira_foto": primeira})
         if feitas:
             print("[origem] modo=%s acoes=%d" % (MODO, len(feitas)), flush=True)
         return dict(ST)

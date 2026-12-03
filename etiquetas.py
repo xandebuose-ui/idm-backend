@@ -61,6 +61,13 @@ def plano():
         _OVR = {d.id: (d.to_dict() or {}) for d in db.collection("mkt_origem_override").stream()}
     except Exception:
         _OVR = {}
+    regra = {}
+    try:   # 03/12: regra unica de origem (ORIGEM_REGRA=1)
+        import origem_regra as _rg
+        if _rg.usar():
+            regra = _rg.ler()
+    except Exception:
+        regra = {}
     vistos = set()
     for c in convs:
         ct = c.get("contact") or {}
@@ -82,8 +89,12 @@ def plano():
         if str(fx.get("origem_codigo") or "").startswith("trafego"):
             quer.append("trafego_meta")
         try:   # origem final pela regra do painel (pega origem que aparece no meio da conversa)
-            import painel_mkt as _pm
-            _b, _c, _p = _pm.classifica(dict(fx, fone=f), _OVR)
+            if regra and f in regra:
+                _rr = regra.get(f) or {}
+                _b, _c = (_rr.get("grupo") if _rr.get("origem") else "nao"), _rr.get("canal")
+            else:
+                import painel_mkt as _pm
+                _b, _c, _p = _pm.classifica(dict(fx, fone=f), _OVR)
             if _b in ("trafego", "reativacao") and "trafego_meta" not in quer:
                 quer.append("trafego_meta")
             elif _b == "mkt" and _CANAL_TAG.get(_c):

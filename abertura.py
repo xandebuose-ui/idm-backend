@@ -30,7 +30,9 @@ TAG = {"trafego": "0eb71244-31a9-40c7-b8c1-423bca594e30", "posop": "0aee1e4e-46f
        "ia": "b0148143-d759-4cf7-be36-b8a93410138b", "google": "7c5ec375-2faa-4893-8022-c78ca84de532",
        "indicacao": "4e07cb93-23a7-4a02-ac6d-fcc7683d85e8"}
 ORIGEM_ID = {"trafego": 587936, "bio": 447442, "site": 447251, "instagram": 392728, "google": 392726,
-             "indicacao": 392727, "ia": 591831}
+             "indicacao": 392727, "ia": 591831, "relacionamento": 446955}
+_RG_COD = {"Tráfego Pago": "trafego", "Página Bio": "bio", "Site": "site", "Instagram": "instagram", "Google": "google",
+           "Indicação": "indicacao", "IA (ChatGPT)": "ia", "Relacionamento Dayane": "relacionamento"}
 _REAT = re.compile(r"quero entender se meu p[oó]s", re.I)
 _FLAC = re.compile(r"flacidez", re.I)
 _POS = re.compile(r"p[oó]s[\s-]*operat|cirurgi|lipo|abdominoplast|mamoplast|operad", re.I)
@@ -133,6 +135,15 @@ def processar(f10, motivo="radar", ad=None, telefone=None, nome=None, forcar=Fal
             return {"ok": True, "motivo": "ruido/fornecedor"}
         camp = (ad or {}).get("campaign_name")
         cod, imediato = _origem(txt1, lead_txts, ad)
+        try:   # 03/12: regra unica de origem (ORIGEM_REGRA=1); anuncio rastreado em tempo real continua valendo
+            import origem_regra as _rg
+            if _rg.usar() and not ad:
+                _ovr = db.collection("mkt_origem_override").document(f10).get().to_dict() or {}
+                _r = _rg.decide(ficha, ms, _ovr, None, man, primeira=True)
+                cod = _RG_COD.get(_r.get("origem"))
+                imediato = _r.get("forca") in ("forte", "gestao")
+        except Exception as _erg:
+            print("[abertura] regra unica:", repr(_erg)[:120], flush=True)
         if not imediato:
             ia_lead = (ia.get("tipo_contato") == "lead") or tipo == "lead"
             idade = None
@@ -189,7 +200,7 @@ def _abrir(db, f10, fone_e164, nome, cod, tags, reat, camp, motivo):
     if tags:
         _don._req("PATCH", "person/tags", {"batch_mode": "add", "tags": tags, "person_ids": [str(pid)]})
     rot = {"trafego": "Tráfego pago", "bio": "Orgânico Bio", "site": "Orgânico Site", "instagram": "Orgânico Instagram",
-           "google": "Google", "indicacao": "Indicação", "ia": "IA"}.get(cod, "Origem não informada")
+           "google": "Google", "indicacao": "Indicação", "ia": "IA", "relacionamento": "Relacionamento Dayane"}.get(cod, "Origem não informada")
     titulo = ("%s%s" % (rot, (" · " + camp) if camp else ""))[:120]
     o = _don._req("POST", "crm/opportunity", {
         "title": titulo, "customer_id": pid, "crm_pipeline_id": PIPE_REAT if reat else PIPE_LEADS,

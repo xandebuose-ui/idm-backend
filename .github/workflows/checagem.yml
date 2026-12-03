@@ -16,3 +16,7 @@ jobs:
         run: python -m compileall -q .
       - name: Erros graves (nome nao definido, sintaxe)
         run: pip install -q ruff && ruff check --select E9,F63,F7,F82 --output-format=github .
+      - name: Testes da regra unica de origem (dados inventados, sem acesso ao CE nem ao Firestore)
+        env:
+          CE_API_KEY: teste-sem-acesso
+        run: pip install -q -r requirements.txt && python tests/teste_origem_regra.py

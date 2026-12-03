@@ -221,6 +221,13 @@ def _abertura(fo, ch):
 # ------------------------------------------------------------------ montagem
 def montar(de, ate, versao="gestao"):
     leads, crm, vendas, ovr = _leads_db(), _crm_db(), _vendas_db(), _ovr_db()
+    regra = {}
+    try:
+        import origem_regra as _rg
+        if _rg.usar():
+            regra = _rg.ler()
+    except Exception as _erg:
+        print("[painel_mkt] regra unica:", repr(_erg)[:120], flush=True)
     bks = _bookings(de, ate)
     lim = ate + "T23:59"
     L, fora = [], []
@@ -265,25 +272,34 @@ def montar(de, ate, versao="gestao"):
             quem, legivel, txt = _abertura(fo, ch)
             if not l.get("primeira_msg_lead") and quem != "equipe" and not legivel:
                 fora.append({"fone": fo, "nome": l.get("nome"), "motivo": "sem conteúdo legível (mensagem que o sistema não exibe)"}); continue
-        b, canal, prova = classifica(l, ovr)
-        if b == "nao" and txt and not o_.get("bucket"):
-            if _REAT.search(txt):
-                b, canal, prova = "reativacao", None, "anúncio de reativação (mensagem do lead)"
-            else:
-                code = _cruz._classifica_origem(txt, {})
-                if code in _COD:
-                    b, canal = _COD[code]; prova = "mensagem do lead: \"%s\"" % txt[:80]
-        if reclique and not o_.get("bucket"):
-            b, canal, prova = "trafego", None, "reclique (lead antigo que voltou pelo anúncio)"
-        if b == "nao" and not o_.get("bucket"):
-            cb, s = _crm_origem(ops)
-            if cb == "base" and quem == "equipe":
-                cri = _pac_criado(fo)
-                lim_cad = (dt.date.fromisoformat(l.get("data_chegada_sp") or ch) - dt.timedelta(days=3)).isoformat()
-                if cri and cri < lim_cad:   # CRM diz base E o cadastro e antigo; cadastro novo = chegou por fora
-                    fora.append({"fone": fo, "nome": l.get("nome"), "motivo": "cliente da base (CRM: %s; cadastro desde %s/%s/%s)" % (s, cri[8:10], cri[5:7], cri[:4])}); continue
-            if cb and cb != "base":
-                b, canal = cb; prova = "registrada no CRM: %s (manual — pode ter erro da equipe)" % s; via_crm = True
+        rr = _rg.da_chegada(regra.get(fo), ch) if (regra and regra.get(fo) and not o_.get("bucket") and not o_.get("nao_lead")) else None   # correcao nova da gestao: caminho antigo
+        if rr and rr.get("grupo") in ("fora", "base") and not o_.get("bucket"):
+            fora.append({"fone": fo, "nome": l.get("nome"), "motivo": rr.get("fora") or ("cliente da base (%s)" % (rr.get("prova") or "")[:80])}); continue
+        if rr:   # 03/12: regra unica de origem (origem_regra.py, ORIGEM_REGRA=1)
+            b = rr.get("grupo") if rr.get("origem") else "nao"
+            canal, prova = rr.get("canal"), rr.get("prova") or "não informada"
+            if reclique and not o_.get("bucket"):
+                b, canal, prova = "trafego", None, "reclique (lead antigo que voltou pelo anúncio)"
+        else:
+            b, canal, prova = classifica(l, ovr)
+            if b == "nao" and txt and not o_.get("bucket"):
+                if _REAT.search(txt):
+                    b, canal, prova = "reativacao", None, "anúncio de reativação (mensagem do lead)"
+                else:
+                    code = _cruz._classifica_origem(txt, {})
+                    if code in _COD:
+                        b, canal = _COD[code]; prova = "mensagem do lead: \"%s\"" % txt[:80]
+            if reclique and not o_.get("bucket"):
+                b, canal, prova = "trafego", None, "reclique (lead antigo que voltou pelo anúncio)"
+            if b == "nao" and not o_.get("bucket"):
+                cb, s = _crm_origem(ops)
+                if cb == "base" and quem == "equipe":
+                    cri = _pac_criado(fo)
+                    lim_cad = (dt.date.fromisoformat(l.get("data_chegada_sp") or ch) - dt.timedelta(days=3)).isoformat()
+                    if cri and cri < lim_cad:   # CRM diz base E o cadastro e antigo; cadastro novo = chegou por fora
+                        fora.append({"fone": fo, "nome": l.get("nome"), "motivo": "cliente da base (CRM: %s; cadastro desde %s/%s/%s)" % (s, cri[8:10], cri[5:7], cri[:4])}); continue
+                if cb and cb != "base":
+                    b, canal = cb; prova = "registrada no CRM: %s (manual — pode ter erro da equipe)" % s; via_crm = True
         if b == "nao" and not o_.get("bucket"):
             if quem is None:
                 quem, legivel, txt = _abertura(fo, ch)

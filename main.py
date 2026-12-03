@@ -1227,7 +1227,8 @@ def _rodar_termometro(motivo="poll"):
         except Exception as _efl:
             print("[fila] atencao:", repr(_efl)[:100], flush=True)
         try:   # 03/12: origem sem prova -> dona pergunta "como conheceu" (lista gravada pelo origem_auto)
-            _odoc = _fw._get_db().collection("escuta_origem").document("pendentes").get().to_dict() or {}
+            import firebase_writer as _fwo
+            _odoc = _fwo._get_db().collection("escuta_origem").document("pendentes").get().to_dict() or {}
             _ovelho = __import__("time").time() - float(_odoc.get("gerado_ts") or 0) > 2400   # rotina parada: nao mostra lista velha
             for _x in ([] if _ovelho else (_odoc.get("itens") or [])[:15]):
                 atencao.append({"conv": None, "nome": "\U0001F4CD " + str(_x.get("nome") or "?"), "telefone": _x.get("telefone"), "grupo": "fila",

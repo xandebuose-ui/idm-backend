@@ -1226,6 +1226,15 @@ def _rodar_termometro(motivo="poll"):
                                    "dono": _x.get("dona") or "Sem dona (fila)"})
         except Exception as _efl:
             print("[fila] atencao:", repr(_efl)[:100], flush=True)
+        try:   # 03/12: origem sem prova -> dona pergunta "como conheceu" (lista gravada pelo origem_auto)
+            _odoc = _fw._get_db().collection("escuta_origem").document("pendentes").get().to_dict() or {}
+            _ovelho = __import__("time").time() - float(_odoc.get("gerado_ts") or 0) > 2400   # rotina parada: nao mostra lista velha
+            for _x in ([] if _ovelho else (_odoc.get("itens") or [])[:15]):
+                atencao.append({"conv": None, "nome": "\U0001F4CD " + str(_x.get("nome") or "?"), "telefone": _x.get("telefone"), "grupo": "fila",
+                                "problema": "Sem origem e sem prova na conversa. Pergunte: Como você conheceu o Instituto? (o Jarbas grava a origem)",
+                                "dono": _x.get("dona") or "Sem dona (fila)"})
+        except Exception as _eor:
+            print("[origem] atencao:", repr(_eor)[:100], flush=True)
         contagem = {k: len(v) for k, v in baldes.items()}
         pendentes = {k: sum(1 for x in v if not x.get("em_dia")) for k, v in baldes.items()}
         # escalados entram na LISTA de Quente (no topo) mas nao na contagem de quentes
@@ -1531,6 +1540,11 @@ def _coletor_start():
             _agd.iniciar(_coletor._SCHED)
         except Exception as _ed:
             print("[donos] nao iniciou:", repr(_ed)[:120], flush=True)
+        try:
+            import origem_auto as _orig  # 03/12: Jarbas IDM poe a origem em todas (ORIGEM_MODO)
+            _orig.iniciar(_coletor._SCHED)
+        except Exception as _eo:
+            print("[origem] nao iniciou:", repr(_eo)[:120], flush=True)
         try:
             if _fin is not None:
                 _fin.iniciar(_coletor._SCHED)   # 28/11: monitor financeiro (FIN_ON)

@@ -141,5 +141,17 @@ ok(compras[0] == R._utc("2026-11-20T13:00:00Z"), "data da compra convertida de S
 ok(R.cliente_antes(orig, compras, R._utc("2026-11-10T12:00:00Z")) is None, "antes da 1a compra ainda e lead")
 ok(R.cliente_antes(orig, compras, R._utc("2026-12-01T12:00:00Z")) is not None, "depois da compra e cliente")
 
+# 15) atendimento avulso pago: comanda avulsa > 0 + pagamento recebido no mesmo dia (o CE grava o pagamento sem valor)
+EV2 = [
+    {"type": "order_created", "created_at": "2026-08-17 12:40:30", "metadata": json.dumps({"type": "order", "final_amount": 18000})},
+    {"type": "title_parcel_received", "created_at": "2026-08-17 12:43:21", "metadata": "[]"},
+    {"type": "order_created", "created_at": "2026-10-19 19:32:35", "metadata": json.dumps({"type": "order", "final_amount": 0})},
+    {"type": "title_parcel_received", "created_at": "2026-10-19 19:32:35", "metadata": json.dumps({"final_amount": 0})},
+    {"type": "order_created", "created_at": "2026-10-25 10:00:00", "metadata": json.dumps({"type": "order", "final_amount": 9000})},
+]
+c2 = R.compras_de(EV2)
+ok(len(c2) == 1, "avulso pago conta (1); cortesia R$ 0 e comanda sem pagamento nao")
+ok(bool(c2) and c2[0] == R._utc("2026-08-17T15:40:30Z"), "data do avulso pago convertida de SP para UTC")
+
 print("\n%d falha(s)" % len(FALHAS))
 sys.exit(1 if FALHAS else 0)

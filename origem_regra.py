@@ -73,8 +73,8 @@ RX = [("Tráfego Pago", re.compile(r"\b(vi|vim pelo|do|pelo|no|num|esse|seu) (an
 PERG = re.compile(r"como (voce |vc )?(nos )?(conheceu|chegou|encontrou|ficou sabendo)|onde (nos )?(conheceu|encontrou|viu)|por onde (nos )?(conheceu|chegou)")
 ZANDU = re.compile(r"zandu|lipari", re.I)   # "CliniCRM" = cadastro feito pelo proprio CE: nao e sistema antigo
 FOLGA = dt.timedelta(days=3)     # o lead costuma escrever antes de a oportunidade ser aberta
-VERSAO = "6"
-VERSOES_ORIGEM = ("4", "5", "6")   # versoes com a mesma decisao de origem (o CE so e alinhado com elas)
+VERSAO = "7"
+VERSOES_ORIGEM = ("4", "5", "6", "7")   # versoes com a mesma decisao de origem (o CE so e alinhado com elas)
 ST = {"ultima": None, "ok": None, "erro": None, "contatos": 0, "recalculados": 0, "por_origem": {}, "revisar": 0}
 
 def usar():
@@ -239,27 +239,40 @@ def compras_ce(customer_id, paginas=6):
     except Exception:
         p = {}
     p = (p.get("data") or p) if isinstance(p, dict) else {}
-    datas = []
+    todos = []
     for pg in range(1, paginas + 1):
         try:
             t = _don._req("GET", "timeline/person/%s?page=%d&per_page=100" % (customer_id, pg)) or {}
         except Exception:
             break
         ev = (t.get("data") or []) if isinstance(t, dict) else []
-        for e in ev:
-            m = _meta(e)
-            valor = m.get("final_amount") or 0
-            try:
-                valor = float(valor)
-            except Exception:
-                valor = 0
-            if valor > 0 and ((e.get("type") == "order_created" and m.get("type") == "sale") or e.get("type") == "title_parcel_received"):
-                quando = _utc(str(e.get("created_at") or "").replace(" ", "T") + "-03:00")   # linha do tempo vem em horario de SP
-                if quando:
-                    datas.append(quando)
+        todos.extend(ev)
         if len(ev) < 100:
             break
-    return str(p.get("origin") or ""), sorted(datas)
+    return str(p.get("origin") or ""), compras_de(todos)
+
+def _valor(m):
+    try:
+        return float(m.get("final_amount") or 0)
+    except Exception:
+        return 0.0
+
+def compras_de(eventos):
+    """[datas UTC das compras] a partir da linha do tempo do CE. Compra = comanda de venda > 0, pagamento recebido > 0,
+    ou atendimento avulso pago: comanda avulsa > 0 com pagamento recebido no mesmo dia (o CE as vezes grava o
+    pagamento sem valor; "pagou = comprou", Xandao 03/12)."""
+    pago_dia = set(str(e.get("created_at") or "")[:10] for e in eventos if e.get("type") == "title_parcel_received")
+    datas = []
+    for e in eventos:
+        m, tp = _meta(e), e.get("type")
+        v = _valor(m)
+        conta = v > 0 and ((tp == "order_created" and m.get("type") == "sale") or tp == "title_parcel_received"
+                           or (tp == "order_created" and m.get("type") == "order" and str(e.get("created_at") or "")[:10] in pago_dia))
+        if conta:
+            quando = _utc(str(e.get("created_at") or "").replace(" ", "T") + "-03:00")   # linha do tempo vem em horario de SP
+            if quando:
+                datas.append(quando)
+    return sorted(datas)
 
 def cliente_antes(origem_cad, compras, quando):
     """Prova de que ja era cliente ANTES de 'quando' (datetime UTC), ou None."""

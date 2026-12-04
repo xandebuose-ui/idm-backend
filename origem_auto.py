@@ -334,7 +334,7 @@ def rodar(motivo="poll"):
                 if oid and rr.get("origem") and rr.get("grupo") != "fora" and ORIG.get(rr["origem"]) != oid and NOME_ID.get(oid) not in ("Relacionamento Dayane", "Outro"):
                     diverg.append({"nome": nome, "ce": NOME_ID.get(oid, oid), "regra": rr["origem"],
                                    "prova": str(rr.get("prova") or "")[:90], "forca": rr.get("forca"), "aberta": ab})
-                    if usar_regra and ALINHAR and rr.get("forca") in ("forte", "gestao") and rr.get("versao") == _rg.VERSAO:
+                    if usar_regra and ALINHAR and rr.get("forca") in ("forte", "gestao") and rr.get("versao") in _rg.VERSOES_ORIGEM:
                         acoes.append({"tipo": "corrigir", "uuid": u, "nome": nome, "de": NOME_ID.get(oid, oid), "para": rr["origem"],
                                       "prova": rr.get("prova"), "o": o, "id": ORIG[rr["origem"]], "silencioso": True})
                         continue

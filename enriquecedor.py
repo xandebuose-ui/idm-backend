@@ -190,6 +190,13 @@ def _deterministica(fk, ficha, msgs, crm, vendas, tt):
     vs = vendas.get(fk) or []
     ganhos = [v for v in vs if v.get("status") == "won"]
     abertos = [v for v in vs if v.get("status") in ("open", "due")]
+    try:   # 03/12: mesma definicao de cliente da regra unica (comprou de verdade); funil CLIENTES sem compra nao conta
+        import origem_regra as _rg
+        _rc = _rg.comprou(fk)
+    except Exception:
+        _rc = None
+    if _rc is not None:
+        comprou_crm = any((o.get("estagio") or "").lower().startswith("ganho") for o in opps) or _rc
     comprou = comprou_crm or bool(ganhos) or _cruz._eh_comprador(fk)
     identidade = "cliente" if comprou else ("lead_cadastrado" if opps else "novo")
     if fk.startswith("sem_fone"):

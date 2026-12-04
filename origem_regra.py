@@ -65,7 +65,8 @@ RX = [("Tráfego Pago", re.compile(r"\b(vi|vim pelo|do|pelo|no|num|esse|seu) (an
 PERG = re.compile(r"como (voce |vc )?(nos )?(conheceu|chegou|encontrou|ficou sabendo)|onde (nos )?(conheceu|encontrou|viu)|por onde (nos )?(conheceu|chegou)")
 ZANDU = re.compile(r"zandu|lipari", re.I)   # "CliniCRM" = cadastro feito pelo proprio CE: nao e sistema antigo
 FOLGA = dt.timedelta(days=3)     # o lead costuma escrever antes de a oportunidade ser aberta
-VERSAO = "4"
+VERSAO = "5"
+VERSOES_ORIGEM = ("4", "5")   # versoes com a mesma decisao de origem (o CE so e alinhado com elas)
 ST = {"ultima": None, "ok": None, "erro": None, "contatos": 0, "recalculados": 0, "por_origem": {}, "revisar": 0}
 
 def usar():
@@ -308,6 +309,9 @@ def avaliar(fi, ms, ops, ovr, manual, origem_cad, compras):
         out.append(r)
     topo = dict(out[-1]) if out else _r(None, "", None)
     topo["chegadas"] = out
+    # 03/12 v5: ja comprou alguma vez (para o termometro saber quem e cliente pela mesma regra)
+    topo["comprou"] = bool(compras) or bool(ZANDU.search(origem_cad or ""))
+    topo["primeira_compra"] = (compras[0].isoformat() + "Z") if compras else None
     return topo
 
 # ---------------------------------------------------------------- rodada
@@ -374,6 +378,21 @@ def atualizar(db=None, opps=None, limite=150):
     ST.update({"ultima": agora, "ok": True, "erro": None, "contatos": len(salvo), "recalculados": recalc, "falhas": falhas,
                "pendentes": sum(1 for f in fones if f not in salvo), "por_origem": porigem, "revisar": rev})
     return dict(salvo)
+
+def comprou(fone):
+    """True/False pela regra (compra de verdade ou sistema antigo); None se a regra esta desligada ou ainda nao calculou."""
+    if not fone or not usar():
+        return None
+    import time as _t
+    try:   # chamado para cada contato do termometro: le o guardado sem copiar (recarrega no maximo a cada 10 min)
+        if _MEM["salvo"] is None or _t.time() - _MEM["ler_ts"] >= 600:
+            ler()
+        r = (_MEM["salvo"] or {}).get(fone)
+    except Exception:
+        return None
+    if not r or "comprou" not in r:
+        return None
+    return bool(r.get("comprou"))
 
 def ler(db=None):
     """Resultado guardado de todos os contatos: {fone: resultado}. Le do Firestore no maximo a cada 10 min."""

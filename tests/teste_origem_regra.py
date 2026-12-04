@@ -109,6 +109,14 @@ r = R.avaliar(fi, [m("2026-10-28T13:00:00", "lead", "Oi, vim pela bio")], [opp("
               [R._utc("2026-11-04T12:00:00Z")])
 ok(r["origem"] == "Página Bio", "oportunidade aberta no dia da venda continua com a origem do lead")
 
+# 12d) marca "comprou" para o termometro (cliente = compra de verdade ou sistema antigo)
+r = R.avaliar(fi, [m("2026-10-28T13:00:00", "lead", "Oi")], [opp("a", "2026-10-28T18:00:00Z")], None, None, "", [])
+ok(r["comprou"] is False, "agendou sem comprar: comprou = nao")
+r = R.avaliar(fi, [m("2026-10-28T13:00:00", "lead", "Oi")], [opp("a", "2026-10-28T18:00:00Z")], None, None, "", [R._utc("2026-11-04T12:00:00Z")])
+ok(r["comprou"] is True and r["primeira_compra"].startswith("2026-11-04"), "comprou depois: comprou = sim")
+r = R.avaliar({}, [m("2026-10-28T13:00:00", "lead", "Oi")], [], None, None, "CRM + Zandu", [])
+ok(r["comprou"] is True, "Zandu: comprou = sim")
+
 # 13) fora da conta
 r = R.decide({"tipo_contato": "fornecedor_parceiro"}, [m("1", "lead", "vi seu anuncio")])
 ok(r["grupo"] == "fora", "fornecedor fica fora")

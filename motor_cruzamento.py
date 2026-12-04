@@ -353,7 +353,22 @@ _FONE2UUID = {}     # telefone normalizado -> set de uuids de paciente
 _UUID_OPPS = {}     # uuid -> lista de oportunidades
 _UUID_COMPROU = set()  # uuids que ja compraram (Ganho/CLIENTES)
 _OPP_NOMES = {}     # nome normalizado -> comprou (fallback quando nao achar por telefone)
-_COMPROU_FONE = set()  # telefones que ja compraram (Ganho/CLIENTES), via API interna
+_COMPROU_FONE = set()  # telefones que ja compraram (Ganho/CLIENTES), via API interna (criterio antigo: so reserva)
+_GANHO_FONE = set()    # 03/12: telefones com oportunidade em etapa Ganho agora (vale na hora)
+
+def _comprou(f):
+    """03/12 (Xandao): cliente = comprou de verdade pela regra unica, OU oportunidade em Ganho agora, OU comprador do Zandu.
+    Funil CLIENTES sem compra nao faz ser cliente. Enquanto a regra nao calculou o contato, vale o criterio antigo."""
+    if not f:
+        return False
+    if f in _GANHO_FONE or _eh_comprador(f):
+        return True
+    try:
+        import origem_regra as _rg
+        r = _rg.comprou(f)
+    except Exception:
+        r = None
+    return r if r is not None else (f in _COMPROU_FONE)
 
 INTERNAL = "https://api.clinicaexperts.com.br"
 
@@ -401,7 +416,7 @@ def _indice_ce():
     # Oportunidades pela API INTERNA do CRM: traz customer.phone de TODO contato (lead incluso).
     # A API oficial so devolve patient{uuid,name} SEM telefone, e lead nao vive em /patients -> por isso falhava.
     _OPP_POR_FONE.clear(); _FONE2UUID.clear(); _UUID_OPPS.clear(); _UUID_COMPROU.clear(); _OPP_NOMES.clear()
-    _COMPROU_FONE.clear()
+    _COMPROU_FONE.clear(); _GANHO_FONE.clear()
     opps, err = _api_interna_all("api/crm/opportunity?per_page=100")
     opps = opps or []
     match = 0
@@ -427,6 +442,8 @@ def _indice_ce():
             _OPP_POR_FONE.setdefault(f, []).append(od)
             if comprou:
                 _COMPROU_FONE.add(f)
+            if stage.lower().startswith("ganho"):
+                _GANHO_FONE.add(f)
             match += 1
         else:
             nm = _norm_nome(cust.get("name"))
@@ -492,7 +509,7 @@ def classifica_identidade(fone_raw, nome=None, idx=None):
     f = _fone(fone_raw)
     if not f:
         return "novo"
-    comprou = (f in _COMPROU_FONE) or _eh_comprador(f)
+    comprou = _comprou(f)
     tem_opp = bool(_OPP_POR_FONE.get(f))
     if not tem_opp:
         nm = _norm_nome(nome)
@@ -635,7 +652,7 @@ def rodar_cruzamento(max_msg=130):
             buckets["sem_telefone"] += 1
             continue
         tem_opp = bool(_OPP_POR_FONE.get(f))
-        comprou = (f in _COMPROU_FONE) or _eh_comprador(f)
+        comprou = _comprou(f)
         if not tem_opp:
             nm = _norm_nome(ct.get("name"))
             if len(nm) >= 5 and " " in nm and nm in _OPP_NOMES:

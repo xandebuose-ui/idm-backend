@@ -120,6 +120,9 @@ ok(r["comprou"] is True, "Zandu: comprou = sim")
 # 13) fora da conta
 r = R.decide({"tipo_contato": "fornecedor_parceiro"}, [m("1", "lead", "vi seu anuncio")])
 ok(r["grupo"] == "fora", "fornecedor fica fora")
+r = R.decide({"fone": "1148631848", "tipo_contato": "cliente"}, [m("1", "equipe", "Como você conheceu?"), m("2", "lead", "indicação da amiga")])
+ok(r["grupo"] == "fora", "telefone da equipe fica fora mesmo com a IA dizendo cliente")
+ok(R._f10("5511948631848") == "1148631848", "telefone com 55 e 9 vira a chave de 10 digitos")
 
 # 14) compra no CE: so venda ou pagamento com valor > 0 (agendamento, cortesia R$ 0 e comanda avulsa sem pagar nao contam)
 EV = [

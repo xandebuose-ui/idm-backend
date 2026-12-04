@@ -45,6 +45,14 @@ COD = {"trafego_pago": "Tráfego Pago", "organico_bio": "Página Bio", "organico
 DECL = {"instagram": "Instagram", "anuncio": "Tráfego Pago", "google": "Google", "site": "Site",
         "indicacao_paciente": "Indicação", "indicacao_cirurgiao": "Indicação", "indicacao_outro": "Indicação"}
 FORA = ("fornecedor_parceiro", "teste_interno", "equipe_interna", "spam", "sem_telefone")
+def _f10(raw):
+    d = re.sub(r"[^0-9]", "", str(raw or ""))
+    if len(d) >= 12 and d.startswith("55"):
+        d = d[2:]
+    return d[:2] + d[-8:] if len(d) in (10, 11) else d
+# telefones da equipe (os mesmos da cadencia e do enriquecedor): nunca sao lead, mesmo que a IA diga "cliente"
+EQUIPE = set(_f10(v.split(":", 1)[-1]) for v in (os.environ.get("ATENDENTES_FONES", "isadora:11948631848,julia:11988611885") + "," +
+             os.environ.get("ENRIQ_INTERNOS", "1897172800")).split(",") if v.strip())
 REAT = re.compile(r"quero entender se meu pos", re.I)
 # indicacao DA CLINICA (nao "o medico me indicou drenagem" / "foi indicado 10 sessoes" / "indicacao do tratamento")
 _OBJ = r"(voces|vcs|a clinica|o instituto|o espaco|a dayane|a day|a dra|a doutora|aqui|esse lugar|essa clinica)"
@@ -65,8 +73,8 @@ RX = [("Tráfego Pago", re.compile(r"\b(vi|vim pelo|do|pelo|no|num|esse|seu) (an
 PERG = re.compile(r"como (voce |vc )?(nos )?(conheceu|chegou|encontrou|ficou sabendo)|onde (nos )?(conheceu|encontrou|viu)|por onde (nos )?(conheceu|chegou)")
 ZANDU = re.compile(r"zandu|lipari", re.I)   # "CliniCRM" = cadastro feito pelo proprio CE: nao e sistema antigo
 FOLGA = dt.timedelta(days=3)     # o lead costuma escrever antes de a oportunidade ser aberta
-VERSAO = "5"
-VERSOES_ORIGEM = ("4", "5")   # versoes com a mesma decisao de origem (o CE so e alinhado com elas)
+VERSAO = "6"
+VERSOES_ORIGEM = ("4", "5", "6")   # versoes com a mesma decisao de origem (o CE so e alinhado com elas)
 ST = {"ultima": None, "ok": None, "erro": None, "contatos": 0, "recalculados": 0, "por_origem": {}, "revisar": 0}
 
 def usar():
@@ -142,7 +150,7 @@ def decide(ficha, ms, ovr=None, cliente=None, tipo_manual=None, primeira=True):
     if g:
         return g
     tipo = tipo_manual or f.get("tipo_contato") or ia.get("tipo_contato")
-    if f.get("interno") or tipo in FORA:
+    if f.get("interno") or tipo in FORA or (f.get("fone") and _f10(f.get("fone")) in EQUIPE):
         return _fora("fora da conta (%s)" % (tipo or "interno"))
     lead = [t for _, de, t in (ms or []) if de == "lead" and (t or "").strip()]
     if primeira:

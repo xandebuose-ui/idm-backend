@@ -65,12 +65,12 @@ RX = [("Tráfego Pago", re.compile(r"\b(vi|vim pelo|do|pelo|no|num|esse|seu) (an
 PERG = re.compile(r"como (voce |vc )?(nos )?(conheceu|chegou|encontrou|ficou sabendo)|onde (nos )?(conheceu|encontrou|viu)|por onde (nos )?(conheceu|chegou)")
 ZANDU = re.compile(r"zandu|lipari", re.I)   # "CliniCRM" = cadastro feito pelo proprio CE: nao e sistema antigo
 FOLGA = dt.timedelta(days=3)     # o lead costuma escrever antes de a oportunidade ser aberta
-VERSAO = "3"
+VERSAO = "4"
 ST = {"ultima": None, "ok": None, "erro": None, "contatos": 0, "recalculados": 0, "por_origem": {}, "revisar": 0}
 
 def usar():
     """ORIGEM_REGRA=1: painel, CE, etiquetas e abertura passam a usar a regra unica. 0 (padrao): so calcula e guarda."""
-    return os.environ.get("ORIGEM_REGRA", "0") == "1"
+    return os.environ.get("ORIGEM_REGRA", "1") == "1"     # 04/12: ligada com OK do Xandao (0 desliga sem publicar)
 
 def _norm(s):
     s = unicodedata.normalize("NFKD", str(s or "").lower())
@@ -279,6 +279,9 @@ def chegadas_do(ops, ficha, ms):
         de = (c["criado"] - FOLGA) if (c["criado"] and i > 0) else None     # a 1a chegada pega tudo de antes
         ate = (ch[i + 1]["criado"] - FOLGA) if i + 1 < len(ch) and ch[i + 1]["criado"] else None
         c["ms"] = [m for m in (ms or []) if (de is None or (_utc(m[0]) or de) >= de) and (ate is None or (_utc(m[0]) or ate) < ate)]
+        # inicio da chegada = 1a mensagem do lead nela (a oportunidade as vezes so e aberta no dia da venda)
+        datas = [d for d in (_utc(m[0]) for m in c["ms"] if m[1] == "lead") if d]
+        c["inicio"] = min(([c["criado"]] if c["criado"] else []) + datas) if (c["criado"] or datas) else None
     return ch
 
 def _ovr_da(chs, ovr):
@@ -298,7 +301,7 @@ def avaliar(fi, ms, ops, ovr, manual, origem_cad, compras):
     io = _ovr_da(chs, ovr)
     out = []
     for i, c in enumerate(chs):
-        cli = cliente_antes(origem_cad, compras, c["criado"]) if c["criado"] else (
+        cli = cliente_antes(origem_cad, compras, c["inicio"]) if c["inicio"] else (
             "veio do sistema antigo (%s)" % origem_cad if ZANDU.search(origem_cad or "") else None)
         r = decide(fi, c["ms"], ovr if i == io else None, cli, manual, primeira=(i == 0))
         r.update({"uuid": c["uuid"], "criado": c["criado"].isoformat() + "Z" if c["criado"] else None, "funil": c["funil"]})

@@ -104,6 +104,11 @@ ok(r["origem"] != "Base de clientes", "cadastro 'CliniCRM' (feito no proprio CE)
 r = R.avaliar({}, [m("2026-12-01T10:00:00", "lead", "Oi")], [opp("a", "2026-12-01T12:00:00Z")], None, None, "CRM + Zandu + Agendamento", [])
 ok(r["origem"] == "Base de clientes", "'CRM + Zandu + Agendamento' e cliente antigo")
 
+# 12c) oportunidade aberta no dia da venda: a 1a compra nao torna a propria chegada "Base"
+r = R.avaliar(fi, [m("2026-10-28T13:00:00", "lead", "Oi, vim pela bio")], [opp("a", "2026-11-04T18:00:00Z")], None, None, "",
+              [R._utc("2026-11-04T12:00:00Z")])
+ok(r["origem"] == "Página Bio", "oportunidade aberta no dia da venda continua com a origem do lead")
+
 # 13) fora da conta
 r = R.decide({"tipo_contato": "fornecedor_parceiro"}, [m("1", "lead", "vi seu anuncio")])
 ok(r["grupo"] == "fora", "fornecedor fica fora")

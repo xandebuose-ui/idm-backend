@@ -1195,6 +1195,20 @@ def _rodar_termometro(motivo="poll"):
             _origem = ((_last_cruz.get("result") or {}).get("origem")) or {}
         except Exception:
             _origem = {}
+        try:   # 04/12: "Origem (mes)" pela regra unica (chegadas de lead do mes; cliente da base e fora da conta nao entram)
+            import origem_regra as _rgt
+            if _rgt.usar():
+                _mes, _cnt = _sp_now().strftime("%Y-%m"), {}
+                for _rr in _rgt.ler().values():
+                    for _ch in (_rr.get("chegadas") or []):
+                        if str(_ch.get("criado") or "")[:7] != _mes or _ch.get("grupo") in ("fora", "base"):
+                            continue
+                        _k = _ch.get("origem") or "sem origem"
+                        _cnt[_k] = _cnt.get(_k, 0) + 1
+                if _cnt:
+                    _origem = _cnt
+        except Exception as _erg:
+            print("[termometro] origem pela regra:", repr(_erg)[:100], flush=True)
         entrada = {"hoje": _eh, "semana": _es, "origem": _origem}
         for _k in baldes:
             baldes[_k].sort(key=lambda x: (x.get("em_dia", False), not (x.get("pendencia") == "Lead esperando resposta" or str(x.get("pendencia") or "").startswith("Encerrar")),

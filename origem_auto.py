@@ -24,7 +24,7 @@ import motor_cruzamento as _cruz
 MODO = os.environ.get("ORIGEM_MODO", "ativo")          # observar | ativo | 0
 REVERTE = os.environ.get("ORIGEM_REVERTE", "1") == "1"
 INICIO_REGRA = os.environ.get("ORIGEM_INICIO", "2026-12-03T18:00:00")   # UTC: so pergunta para oportunidade criada depois
-ALINHAR = os.environ.get("ORIGEM_ALINHAR", "0") == "1"     # corrige oportunidade de lead que diverge da regra unica
+ALINHAR = os.environ.get("ORIGEM_ALINHAR", "1") == "1"   # 04/12: ligado com OK do Xandao     # corrige oportunidade de lead que diverge da regra unica
 MAX_GRAVA = int(os.environ.get("ORIGEM_MAX_GRAVA", "30"))
 JARBAS_PROF = 114902
 FILA_ID = int(os.environ.get("FILA_SELLER_ID", "96191"))
@@ -329,13 +329,14 @@ def rodar(motivo="poll"):
                     base[u] = oid
                 # 5) regra unica x CE: divergencia em oportunidade de lead (sempre lista; corrige so com ORIGEM_ALINHAR=1)
                 rr = _rg.da_oportunidade(regra.get(_fone(o) or ""), u) if regra else {}
-                pipe = str(o.get("pipeline_name") or "").upper()
-                if oid and rr.get("origem") and rr.get("grupo") != "fora" and ORIG.get(rr["origem"]) != oid and NOME_ID.get(oid) not in ("Relacionamento Dayane", "Outro") and pipe.startswith(("LEADS", "REATIV")):
+                # 04/12 (Xandao: "corrigir tudo"): todos os funis, abertas e fechadas; so prova forte/da gestao e so com o
+                # calculo da versao atual da regra. Correcao de dado antigo nao gera aviso para a equipe.
+                if oid and rr.get("origem") and rr.get("grupo") != "fora" and ORIG.get(rr["origem"]) != oid and NOME_ID.get(oid) not in ("Relacionamento Dayane", "Outro"):
                     diverg.append({"nome": nome, "ce": NOME_ID.get(oid, oid), "regra": rr["origem"],
                                    "prova": str(rr.get("prova") or "")[:90], "forca": rr.get("forca"), "aberta": ab})
-                    if usar_regra and ALINHAR and ab and rr.get("forca") in ("forte", "gestao"):
+                    if usar_regra and ALINHAR and rr.get("forca") in ("forte", "gestao") and rr.get("versao") == _rg.VERSAO:
                         acoes.append({"tipo": "corrigir", "uuid": u, "nome": nome, "de": NOME_ID.get(oid, oid), "para": rr["origem"],
-                                      "prova": rr.get("prova"), "o": o, "id": ORIG[rr["origem"]]})
+                                      "prova": rr.get("prova"), "o": o, "id": ORIG[rr["origem"]], "silencioso": True})
                         continue
                 # 1) sem origem
                 if not oid:
@@ -382,7 +383,7 @@ def rodar(motivo="poll"):
                 grava(a["uuid"], alvo)
                 base[a["uuid"]] = alvo
                 feitas.append(item)
-                if a["tipo"] != "gravar":
+                if a["tipo"] != "gravar" and not a.get("silencioso"):
                     fila_av.append(_item(a, agora))
             except Conferencia as e:
                 base[a["uuid"]] = e.origem_ficou
